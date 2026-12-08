@@ -18,9 +18,17 @@ Parameters used:
   sphere_radius       outer radius R of the shell [cm], required
   rho_initial         density normalization [g/cm^3], required
   flow_velocity       radial velocity of the flux [c], required
+  eos_type            must be "polytropic", required
   shell_alpha, shell_inner_radius, shell_rim_width,
   shell_inner_rim_width, shell_outer_rim_width
                       geometry of the shell; same defaults as in params.h
+  poly_gamma, pressure_initial, initial_abar
+                      equation of state; same defaults as in params.h
+
+Thermodynamics follow the polytropic EoS of FleCSPH (eos.h):
+  K = pressure_initial / rho_initial^poly_gamma,   P = K rho^poly_gamma,
+  eps = int_energy = P / ((poly_gamma - 1) rho)    [erg/g],
+  temperature = amu abar (poly_gamma - 1) eps / kB [K].
 
 Layout of the output: 3D datasets with shape (Ntheta, Nphi, Nr) and 1D grids
 "theta", "phi", "r" [cm]; velocities are in units of c.
@@ -42,12 +50,11 @@ NPHI = 16
 DR_TARGET = 1.0e6        # radial grid spacing [cm]
 NR_MIN_SEGMENT = 20      # minimal number of intervals per rim / body
 
+AMU = 1.66053878e-24     # [g], as in physics/units.h
+K_B = 1.3806505e-16      # [erg/K]
+
 # fields which are constant in space
 CONSTANTS = {
-    "int_energy": 5e22,
-    "eps": 5e22,
-    "pressure": 10.0,
-    "temperature": 10.0,
     "y_e": 0.23,
 }
 
@@ -58,6 +65,9 @@ DEFAULTS = {
     "shell_rim_width": 0.25,
     "shell_inner_rim_width": -1.0,
     "shell_outer_rim_width": -1.0,
+    "poly_gamma": 1.4,
+    "pressure_initial": 1.0,
+    "initial_abar": 12.0,
 }
 
 
@@ -144,12 +154,14 @@ def main():
 
     par = read_parameter_file(args.parfile)
     required = ["input_flux_files", "density_profile", "sphere_radius",
-                "rho_initial", "flow_velocity"]
+                "rho_initial", "flow_velocity", "eos_type"]
     missing = [k for k in required if k not in par]
     if missing:
         sys.exit(f"ERROR: missing in {args.parfile}: {', '.join(missing)}")
     if par["density_profile"].lower() != "shell":
         sys.exit('ERROR: only density_profile = "shell" is supported')
+    if par["eos_type"].lower() != "polytropic":
+        sys.exit('ERROR: only eos_type = "polytropic" is supported')
 
     output = par["input_flux_files"]
     if not output.endswith(".h5"):
@@ -166,6 +178,10 @@ def main():
                  "must be positive")
     q = num("shell_rim_width")
     q1, q2 = num("shell_inner_rim_width"), num("shell_outer_rim_width")
+    gamma, P0 = num("poly_gamma"), num("pressure_initial")
+    if gamma <= 1.0 or P0 <= 0:
+        sys.exit("ERROR: need poly_gamma > 1 and pressure_initial > 0")
+    K = P0 / rho0**gamma  # polytropic constant, as in FleCSPH
     shell = Shell(num("shell_inner_radius"),
                   q if q1 < 0 else q1,
                   q if q2 < 0 else q2,
@@ -178,8 +194,15 @@ def main():
 
     x = r / R
     x[0], x[-1] = shell.h, 1.0  # guard against round-off at the edges
+    rho = rho0 * shell(x)
+    pressure = K * rho**gamma
+    eps = K * rho**(gamma - 1) / (gamma - 1)
     fields = {
-        "density": rho0 * shell(x),
+        "density": rho,
+        "pressure": pressure,
+        "int_energy": eps,
+        "eps": eps,
+        "temperature": AMU * num("initial_abar") * (gamma - 1) * eps / K_B,
         "radial_vel": np.full(r.size, v),
         "theta_vel": np.zeros(r.size),
         "phi_vel": np.zeros(r.size),
@@ -203,6 +226,10 @@ def main():
     if shell.a > 0:
         print(f"  density at inner joint: {rho0 * shell.a**shell.alpha:.6g}"
               " g/cm^3")
+        print(f"  pressure at inner joint: {K * (rho0 * shell.a**shell.alpha)**gamma:.6g}"
+              " erg/cm^3")
+    print(f"  EoS: polytropic, gamma = {gamma:g}, K = {K:.6g} (cgs), "
+          f"P/rho = {P0 / rho0:.6g} cm^2/s^2 at rho_initial")
     print(f"  flux duration of body : {(R_max - R_b) / (v * C_LIGHT):.6g} s")
     print("  mass [Msun]           : inner rim {:.6g}, body {:.6g}, "
           "outer rim {:.6g}, total {:.6g}".format(*masses, sum(masses)))
