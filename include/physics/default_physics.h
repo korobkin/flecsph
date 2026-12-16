@@ -65,6 +65,79 @@ int64_t iteration = 0;
 namespace physics {
 using namespace param;
 
+/**
+ * Ghost correction for the inflow boundary (inflow_ghost_correction = yes).
+ *
+ * The INACTIVE particles inside the extraction sphere R_b carry the
+ * inverted density rho^dagger(r') = rho~(R_b^2/r') (R_b/r')^6, whose
+ * logarithmic slope at R_b differs from the one of the emerged flow by
+ * -2/R_b, for any flux. SPH sums which mix both sides of R_b see this kink.
+ * The correction evaluates them in the "continuation space": an INACTIVE
+ * particle at r' is moved along its direction to the radius of its
+ * ballistic continuation, r_g = 2 R_b - R_b^2/r', where the density is
+ * smooth across R_b. ACTIVE particles stay where they are, masses do not
+ * change, and the map has unit derivative at R_b. The velocity slots of
+ * INACTIVE particles hold (v_r, v_theta, v_phi), which are converted to
+ * Cartesian components. Derivation: density_inversion_parker_wind.ipynb.
+ */
+namespace ghost {
+
+inline bool
+enabled() {
+  return enable_inflow and inflow_ghost_correction;
+}
+
+// position in the continuation space
+inline point_t
+position(const body & b) {
+  const point_t pos = b.coordinates();
+  if (not (enabled() and b.state() == INACTIVE)) return pos;
+  const double R_b = influx::extraction_radius,
+               r_p = flecsph::magnitude(pos);
+  if (not (r_p > 0.)) return pos;
+  const double r_g = std::max(2.*R_b - R_b*R_b/r_p, 0.);
+  return (r_g/r_p)*pos;
+}
+
+// Cartesian velocity (INACTIVE particles store spherical components)
+inline point_t
+velocity(const body & b, const point_t & vel) {
+  if (not (enabled() and b.state() == INACTIVE)) return vel;
+  const point_t pos = b.coordinates();
+  const double R = sqrt(pos[0]*pos[0] + pos[1]*pos[1]),
+               r = flecsph::magnitude(pos);
+  if (not (r > 0.)) return vel;
+  const double sin_tht = R/r, cos_tht = pos[2]/r,
+               cos_phi = (R > 0.) ? pos[0]/R : 1.,
+               sin_phi = (R > 0.) ? pos[1]/R : 0.;
+  const double vr = vel[0], vth = vel[1], vphi = vel[2];
+  return point_t{vr*sin_tht*cos_phi + vth*cos_tht*cos_phi - vphi*sin_phi,
+                 vr*sin_tht*sin_phi + vth*cos_tht*sin_phi + vphi*cos_phi,
+                 vr*cos_tht         - vth*sin_tht};
+}
+
+// Are the SPH sums for this particle evaluated in the continuation space?
+// ACTIVE particles: always. INACTIVE particles: only within two smoothing
+// lengths of R_b, where they can be neighbors of ACTIVE particles and the
+// map is regular (it degenerates at r' = R_b/2). Deeper INACTIVE particles
+// keep the inverted density, which no ACTIVE particle sees.
+inline bool
+use_for(const body & a) {
+  if (not enabled()) return false;
+  if (a.state() != INACTIVE) return true;
+  const double R_b = influx::extraction_radius,
+               r_p = flecsph::magnitude(a.coordinates());
+  return (R_b - r_p < 2.*a.radius()) and (r_p > .5*R_b);
+}
+
+// forces and energy equations are only needed for ACTIVE particles
+inline bool
+use_for_rhs(const body & a) {
+  return enabled() and a.state() != INACTIVE;
+}
+
+} // namespace ghost
+
 void
 compute_cofm(node * cofm, std::vector<body *> ents, std::vector<node *> nodes) {
   // Then compute the CoFM
@@ -286,7 +359,9 @@ void
 compute_density(body & particle, std::vector<body *> & nbs) {
   using namespace kernels;
   const double h_a = particle.radius();
-  const point_t pos_a = particle.coordinates();
+  const bool use_ghost = ghost::use_for(particle);
+  const point_t pos_a = use_ghost ? ghost::position(particle)
+                                  : particle.coordinates();
   const int n_nb = nbs.size();
   const auto id_a = particle.id();
   mpi_assert(n_nb > 0);
@@ -297,7 +372,7 @@ compute_density(body & particle, std::vector<body *> & nbs) {
     const body * const nb = nbs[b];
     m_[b] = nb->mass();
     h_[b] = nb->radius();
-    point_t pos_b = nb->coordinates();
+    point_t pos_b = use_ghost ? ghost::position(*nb) : nb->coordinates();
     const double r_ab = flecsph::magnitude(pos_a - pos_b);
     r_a_[b] = r_ab;
     minsep = (id_a == nb->id()) ? minsep : std::min(minsep, r_ab);
@@ -405,8 +480,11 @@ compute_signalspeed(body & particle, std::vector<body *> & nbs) {
   using namespace flecsph;
   // this particle (index 'a')
   const double c_a = particle.getSoundspeed();
-  const point_t pos_a = particle.coordinates(),
-                  v_a = particle.getVelocity();
+  const bool use_ghost = ghost::use_for(particle);
+  const point_t pos_a = use_ghost ? ghost::position(particle)
+                                  : particle.coordinates(),
+                  v_a = use_ghost ? ghost::velocity(particle, particle.getVelocity())
+                                  : particle.getVelocity();
 
   // neighbor particles (index 'b')
   const int n_nb = nbs.size();
@@ -415,9 +493,10 @@ compute_signalspeed(body & particle, std::vector<body *> & nbs) {
 
   for(int b = 0; b < n_nb; ++b) {
     const body * const nb = nbs[b];
-    const point_t pos_b  = nb->coordinates();
+    const point_t pos_b  = use_ghost ? ghost::position(*nb) : nb->coordinates();
     n_a_[b] = (pos_a - pos_b)/distance(pos_a, pos_b);
-    v_a_[b]   = v_a - nb->getVelocity();
+    v_a_[b]   = v_a - (use_ghost ? ghost::velocity(*nb, nb->getVelocity())
+                                 : nb->getVelocity());
     c_a_[b]   = std::max(c_a, nb->getSoundspeed());
   }
 
@@ -442,11 +521,14 @@ compute_divv(body & particle, std::vector<body *> & nbs) {
   // compute the divergence
   double div_v = 0.0;
   const double h_a = particle.radius();
-  const point_t & pos_a = particle.coordinates();
-  const point_t &   v_a = particle.getVelocity();
+  const bool use_ghost = ghost::use_for(particle);
+  const point_t pos_a = use_ghost ? ghost::position(particle)
+                                  : particle.coordinates();
+  const point_t   v_a = use_ghost ? ghost::velocity(particle, particle.getVelocity())
+                                  : particle.getVelocity();
   for(int b = 0 ; b < nbs.size(); ++b){
     const body * const nb = nbs[b];
-    const point_t & pos_b = nb->coordinates();
+    const point_t pos_b = use_ghost ? ghost::position(*nb) : nb->coordinates();
     const double h_ab = .5*(h_a + nb->radius());
     // const double h_b = nb->radius(); // DEBUG
     const double  m_b = nb->mass();
@@ -568,6 +650,7 @@ compute_acceleration(body & particle, std::vector<body *> & nbs) {
   const point_t pos_a = particle.coordinates(),
                 v12_a = particle.getVelocityhalf();
   const int state_a = particle.state();
+  const bool use_ghost = ghost::use_for_rhs(particle);
 
   // neighbor particles (index 'b')
   const int n_nb = nbs.size();
@@ -579,8 +662,9 @@ compute_acceleration(body & particle, std::vector<body *> & nbs) {
     rho_[b] = nb->getDensity();
     P_[b]   = nb->getPressure();
     state_[b] = nb->state();
-    pos_[b] = nb->coordinates();
-    v12_[b] = nb->getVelocityhalf();
+    pos_[b] = use_ghost ? ghost::position(*nb) : nb->coordinates();
+    v12_[b] = use_ghost ? ghost::velocity(*nb, nb->getVelocityhalf())
+                        : nb->getVelocityhalf();
     c_[b]   = nb->getSoundspeed();
     h_[b]   = nb->radius();
     m_[b]   = nb->mass() * (pos_[b]!=pos_a); // if same particle, m_b->0
@@ -925,20 +1009,25 @@ compute_dudt(body & particle, std::vector<body *> & nbs) {
   const point_t pos_a = particle.coordinates(),
                 vel_a = particle.getVelocity(),
                 v12_a = particle.getVelocityhalf();
+  const bool use_ghost = ghost::use_for_rhs(particle);
 
   // neighbor particles (index 'b')
   const int n_nb = nbs.size();
   double rho_[n_nb],P_[n_nb],h_[n_nb],m_[n_nb],c_[n_nb],Pi_a_[n_nb],alpha_[n_nb];
   double vab_dot_DiWa_[n_nb];
   point_t pos_[n_nb], vel_[n_nb], v12_[n_nb];
+  bool inactive_[n_nb];
 
   for(int b = 0; b < n_nb; ++b) {
     const body * const nb = nbs[b];
     rho_[b] = nb->getDensity();
     P_[b]   = nb->getPressure();
-    pos_[b] = nb->coordinates();
-    vel_[b] = nb->getVelocity();
-    v12_[b] = nb->getVelocityhalf();
+    inactive_[b] = (nb->state() == INACTIVE);
+    pos_[b] = use_ghost ? ghost::position(*nb) : nb->coordinates();
+    vel_[b] = use_ghost ? ghost::velocity(*nb, nb->getVelocity())
+                        : nb->getVelocity();
+    v12_[b] = use_ghost ? ghost::velocity(*nb, nb->getVelocityhalf())
+                        : nb->getVelocityhalf();
     c_[b]   = nb->getSoundspeed();
     h_[b]   = nb->radius();
     m_[b]   = nb->mass() * (pos_[b]!=pos_a);
@@ -956,6 +1045,8 @@ compute_dudt(body & particle, std::vector<body *> & nbs) {
                 rho_ab = .5*(rho_a + rho_[b]),
                   c_ab = .5*(c_a + c_[b]);
     Pi_a_[b] = sph_artificial_viscosity(alpha_ab, rho_ab, c_ab, mu_ab);
+    // as in compute_acceleration: no viscosity with the inflow particles
+    if (use_ghost and inactive_[b]) Pi_a_[b] = 0;
     point_t DiWab  = sph_kernel_gradient(pos_ab,h_ab);
     // point_t DiWab = .5*(sph_kernel_gradient(pos_ab,h_a)  // DEBUG
     //                  + sph_kernel_gradient(pos_ab,h_[b]));
@@ -1020,20 +1111,25 @@ compute_dedt(body & particle, std::vector<body *> & nbs) {
                 v12_a = particle.getVelocityhalf(),
                  ga_a = particle.getGAcceleration();
   const double gv = dot(ga_a,vel_a);
+  const bool use_ghost = ghost::use_for_rhs(particle);
 
   // neighbor particles (index 'b')
   const int n_nb = nbs.size();
   double rho_[n_nb],P_[n_nb],h_[n_nb],m_[n_nb],c_[n_nb],Pi_a_[n_nb],alpha_[n_nb];
   double va_dot_DiWa_[n_nb], vb_dot_DiWa_[n_nb];
   point_t pos_[n_nb], vel_[n_nb], v12_[n_nb];
+  bool inactive_[n_nb];
 
   for(int b = 0; b < n_nb; ++b) {
     const body * const nb = nbs[b];
     rho_[b]   = nb->getDensity();
     P_[b]     = nb->getPressure();
-    pos_[b]   = nb->coordinates();
-    vel_[b]   = nb->getVelocity();
-    v12_[b]   = nb->getVelocityhalf();
+    inactive_[b] = (nb->state() == INACTIVE);
+    pos_[b]   = use_ghost ? ghost::position(*nb) : nb->coordinates();
+    vel_[b]   = use_ghost ? ghost::velocity(*nb, nb->getVelocity())
+                          : nb->getVelocity();
+    v12_[b]   = use_ghost ? ghost::velocity(*nb, nb->getVelocityhalf())
+                          : nb->getVelocityhalf();
     c_[b]     = nb->getSoundspeed();
     h_[b]     = nb->radius();
     m_[b]     = nb->mass() * (pos_[b]!=pos_a);
@@ -1051,6 +1147,8 @@ compute_dedt(body & particle, std::vector<body *> & nbs) {
                 rho_ab = .5*(rho_a + rho_[b]),
                   c_ab = .5*(c_a + c_[b]);
     Pi_a_[b] = sph_artificial_viscosity(alpha_ab, rho_ab, c_ab, mu_ab);
+    // as in compute_acceleration: no viscosity with the inflow particles
+    if (use_ghost and inactive_[b]) Pi_a_[b] = 0;
     point_t DiWab = sph_kernel_gradient(pos_ab,h_ab);
     // point_t DiWab = .5*(sph_kernel_gradient(pos_ab,h_a) // DEBUG
     //                  + sph_kernel_gradient(pos_ab,h_[b]));

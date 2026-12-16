@@ -1048,6 +1048,16 @@ DECLARE_PARAM(bool, init_zero_velocity, false)
 DECLARE_PARAM(bool, enable_inflow, false)
 #endif
 
+//- ghost correction for the inflow boundary: SPH sums between ACTIVE and
+//  INACTIVE particles are computed in the "continuation space", where each
+//  INACTIVE particle at the inverted radius r' is moved along its direction
+//  to the ballistic-continuation radius r_g = 2 R_b - R_b^2/r' (R_b is the
+//  extraction radius). This removes the kink of the inverted density at R_b,
+//  d ln(rho)/dr jumps by -2/R_b (see density_inversion_parker_wind.ipynb).
+#ifndef inflow_ghost_correction
+DECLARE_PARAM(bool, inflow_ghost_correction, false)
+#endif
+
 //- file pattern for input flux files (see influx.h for format)
 #ifndef input_flux_files
 DECLARE_STRING_PARAM(input_flux_files, "")
@@ -1913,6 +1923,10 @@ set_param(const std::string & param_name, const std::string & param_value) {
 //
 #ifndef enable_inflow
   READ_BOOLEAN_PARAM(enable_inflow)
+#endif
+
+#ifndef inflow_ghost_correction
+  READ_BOOLEAN_PARAM(inflow_ghost_correction)
 #endif
 
 #ifndef input_flux_files
