@@ -66,12 +66,13 @@ static double mesa_q;     // ratio of the slope width to the radius
 // constants for the shell profile density
 static double shell_rho0;
 static double shell_h;    // if >0: fraction of the radius for the hole
-static double shell_q;    // transitional boundary thickness wrt the radius
+static double shell_q1;   // inner rim width wrt the radius
+static double shell_q2;   // outer rim width wrt the radius
 static double shell_al;   // power-law index in the body of the shell
 static double shell_am, shell_bm; // inner rim parabola coefficients
 static double shell_ap, shell_bp; // outer rim parabola coefficients
 static double shell_ma, shell_mb; // enclosed mass at the rim joints
-static double shell_gmq;          // outer rim mass antiderivative at r = 1-q
+static double shell_gmq;          // outer rim mass antiderivative at r = 1-q2
 
 // tabulated density profiles
 static std::vector<double> rad_grid;
@@ -284,26 +285,32 @@ drhodr_mesa_density(const double r) {
  *
  *                / 0                        if r < h;
  *                |
- *                | am*s^2 + bm*s = P-(r)    if h <= r < h+q,   s = r - h;
+ *                | am*s^2 + bm*s = P-(r)    if h <= r < h+q1,  s = r - h;
  *                |
- *  rho(r) = rho0 <  r^alpha                 if h+q <= r < 1 - q;
+ *  rho(r) = rho0 <  r^alpha                 if h+q1 <= r < 1 - q2;
  *                |
- *                | ap*t^2 + bp*t = P+(r)    if 1 - q <= r < 1,  t = r - 1;
+ *                | ap*t^2 + bp*t = P+(r)    if 1 - q2 <= r < 1, t = r - 1;
  *                |
  *                \ 0                        if 1 <= r.
  *
  * The two rims are the unique parabolas which vanish at the edges of the
  * shell (P-(h) = 0, P+(1) = 0) and join the power law smoothly, i.e. both
- * the value and the derivative are continuous at r = h+q and at r = 1-q.
- * With a = h+q, b = 1-q, f(r) = r^alpha this gives:
+ * the value and the derivative are continuous at r = h+q1 and at r = 1-q2.
+ * With a = h+q1, b = 1-q2, f(r) = r^alpha this gives:
  *
- *    am = (q f'(a) - f(a))/q^2,      bm = (2 f(a) - q f'(a))/q,
- *    ap = -(f(b) + q f'(b))/q^2,     bp = -(2 f(b) + q f'(b))/q.
+ *    am = (q1 f'(a) - f(a))/q1^2,    bm = (2 f(a) - q1 f'(a))/q1,
+ *    ap = -(f(b) + q2 f'(b))/q2^2,   bp = -(2 f(b) + q2 f'(b))/q2.
+ *
+ * The widths of the inner (q1) and outer (q2) rims are independent; they are
+ * set by shell_inner_rim_width and shell_outer_rim_width, each of which
+ * falls back to shell_rim_width if not specified.
  *
  * For alpha = 0 this reduces to the flat-top ("mesa"-like) shell:
- * rho = rho0 (1 - (r-h-q)^2/q^2) and rho = rho0 (1 - (r-(1-q))^2/q^2).
- * The rims stay non-negative as long as alpha*q <= 2(h+q) (inner) and
- * alpha*q >= -2(1-q) (outer).
+ * rho = rho0 (1 - (r-h-q1)^2/q1^2) and rho = rho0 (1 - (r-(1-q2))^2/q2^2).
+ * For q1 = 0 (q2 = 0) the inner (outer) rim degenerates into a sharp edge,
+ * i.e. the power law extends all the way to r = h (r = 1).
+ * The rims stay non-negative as long as alpha*q1 <= 2(h+q1) (inner) and
+ * alpha*q2 >= -2(1-q2) (outer). See doc/shell_profile.ipynb.
  */
 
 /**
@@ -340,31 +347,54 @@ shell_mass_helper_body(const double r1, const double r2) {
 
 /**
  * @brief  precompute the rim coefficients and the mass integration constants
- *         from shell_h, shell_q and shell_al
+ *         from shell_h, shell_q1, shell_q2 and shell_al
  */
 void
 shell_init_coefficients() {
-  const double q = shell_q, al = shell_al;
-  const double a = shell_h + q, b = 1. - q;
-  const double fa = pow(a, al), dfa = al * pow(a, al - 1.);
-  const double fb = pow(b, al), dfb = al * pow(b, al - 1.);
+  const double q1 = shell_q1, q2 = shell_q2, al = shell_al;
+  const double a = shell_h + q1, b = 1. - q2;
+  // tolerance for round-off, e.g. h + q1 = 1 - q2 for a shell without a body
+  const double tol = 1e-12;
 
-  // rim parabolas: tangent to r^alpha at the joints, zero at the edges
-  shell_am = (q * dfa - fa) / SQ(q);
-  shell_bm = (2. * fa - q * dfa) / q;
-  shell_ap = -(fb + q * dfb) / SQ(q);
-  shell_bp = -(2. * fb + q * dfb) / q;
+  // the rims must fit between the hole and the outer edge of the shell
+  if(q1 < 0.0 or q2 < 0.0 or shell_h < 0.0 or a > b + tol) {
+    log_one(error) << "shell profile: invalid geometry: h = " << shell_h
+                   << ", q1 = " << q1 << ", q2 = " << q2
+                   << " (need h >= 0, q1 >= 0, q2 >= 0, h + q1 + q2 <= 1)"
+                   << std::endl;
+    assert(q1 >= 0.0 and q2 >= 0.0 and shell_h >= 0.0 and a <= b + tol);
+  }
+
+  // rim parabolas: tangent to r^alpha at the joints, zero at the edges.
+  // For zero rim width the rim degenerates into a sharp edge of the shell:
+  // its branch of the profile below is then never taken, and vanishing
+  // coefficients also make its contribution to the enclosed mass vanish
+  shell_am = shell_bm = shell_ap = shell_bp = 0.0;
+  if(q1 > 0.0) {
+    const double fa = pow(a, al), dfa = al * pow(a, al - 1.);
+    shell_am = (q1 * dfa - fa) / SQ(q1);
+    shell_bm = (2. * fa - q1 * dfa) / q1;
+  }
+  if(q2 > 0.0) {
+    const double fb = pow(b, al), dfb = al * pow(b, al - 1.);
+    shell_ap = -(fb + q2 * dfb) / SQ(q2);
+    shell_bp = -(2. * fb + q2 * dfb) / q2;
+  }
 
   // integration constants: mass enclosed at the two joints (for rho0 = 1)
-  shell_ma = 4. * M_PI * shell_mass_helper_inner(q);
+  shell_ma = 4. * M_PI * shell_mass_helper_inner(q1);
   shell_mb = shell_ma + shell_mass_helper_body(a, b);
-  shell_gmq = shell_mass_helper_outer(-q);
+  shell_gmq = shell_mass_helper_outer(-q2);
 
   // the rims dip below zero outside of these bounds
-  if(al * q > 2. * a or al * q < -2. * b)
+  if(al * q1 > 2. * a)
     log_one(warn) << "shell profile: alpha = " << al << " is too steep for "
-                  << "h = " << shell_h << ", q = " << q
-                  << ": density is negative inside the rims" << std::endl;
+                  << "h = " << shell_h << ", q1 = " << q1
+                  << ": density is negative inside the inner rim" << std::endl;
+  if(al * q2 < -2. * b)
+    log_one(warn) << "shell profile: alpha = " << al << " is too steep for "
+                  << "q2 = " << q2
+                  << ": density is negative inside the outer rim" << std::endl;
 }
 
 double
@@ -372,14 +402,16 @@ drhodr_shell_density(const double r) {
   assert(gdimension == 3);
   double drhodr = 0.0;
   const double small_eps = 1e-4;
-  const double q = shell_q;
+  const double q1 = shell_q1, q2 = shell_q2;
   const double h = shell_h;
   if(r < h)
     drhodr = 0.0;
-  else if(r < h + q)
+  else if(r < h + q1)
     drhodr = 2. * shell_am * (r - h) + shell_bm;
-  else if(r < 1. - q)
-    drhodr = shell_al * pow(r, shell_al - 1.);
+  else if(r < 1. - q2)
+    // the check on alpha keeps 0*pow(0,-1) from turning into a NaN at r = 0,
+    // which is reachable when both the hole and the rims have zero width
+    drhodr = (shell_al == 0.0) ? 0.0 : shell_al * pow(r, shell_al - 1.);
   else if(r < 1. - small_eps)
     drhodr = 2. * shell_ap * (r - 1.) + shell_bp;
   return drhodr * shell_rho0;
@@ -390,15 +422,15 @@ rho_shell_density(const double r) {
   assert(gdimension == 3);
   double rho = 0.0;
   const double small_eps = 1e-4;
-  const double q = shell_q;
+  const double q1 = shell_q1, q2 = shell_q2;
   const double h = shell_h;
   if(r < h)
     rho = 0.0;
-  else if(r < h + q) {
+  else if(r < h + q1) {
     const double s = r - h;
     rho = shell_am * SQ(s) + shell_bm * s;
   }
-  else if(r < 1. - q)
+  else if(r < 1. - q2)
     rho = pow(r, shell_al);
   else if(r < 1. - small_eps) {
     const double t = r - 1.;
@@ -414,15 +446,15 @@ mass_shell_density(const double r) {
   assert(gdimension == 3);
   double mass = 0.0;
   const double small_eps = 1e-4;
-  const double q = shell_q;
+  const double q1 = shell_q1, q2 = shell_q2;
   const double h = shell_h;
 
   if(r < h)
     mass = 0.0;
-  else if(r < h + q) // integration constant vanishes: M(h) = 0
+  else if(r < h + q1) // integration constant vanishes: M(h) = 0
     mass = 4. * M_PI * shell_mass_helper_inner(r - h);
-  else if(r < 1. - q)
-    mass = shell_ma + shell_mass_helper_body(h + q, r);
+  else if(r < 1. - q2)
+    mass = shell_ma + shell_mass_helper_body(h + q1, r);
   else {
     const double x = (r > 1. - small_eps) ? (1. - small_eps) : r;
     mass = shell_mb + 4. * M_PI * (shell_mass_helper_outer(x - 1.) - shell_gmq);
@@ -714,6 +746,14 @@ read_input_density_h5file(const char * ifname) {
            int ijk1 = ir + dims[2]*(jpha + (dims[1] + 1)*1);
            int ijk0 = ir + dims[2]*(jph  + (dims[1] + 1)*0);
            rho_grid[ijk0] = rho_grid[ijk1];
+           p_grid[ijk0] = p_grid[ijk1];
+           ie_grid[ijk0] = ie_grid[ijk1];
+           eps_grid[ijk0] = eps_grid[ijk1];
+           temp_grid[ijk0] = temp_grid[ijk1];
+           ye_grid[ijk0] = ye_grid[ijk1];
+           vr_grid[ijk0] = vr_grid[ijk1];
+           vt_grid[ijk0] = vt_grid[ijk1];
+           vp_grid[ijk0] = vp_grid[ijk1];
 
            ijk1 = ir + dims[2]*(jpha + (dims[1] + 1)*(dims[0]));
            ijk0 = ir + dims[2]*(jph  + (dims[1] + 1)*(dims[0] + 1));
@@ -733,6 +773,18 @@ read_input_density_h5file(const char * ifname) {
    theta_grid[dims[0] + 1] = 2*M_PI - theta_grid[dims[0]];
    dims[0] += 2;
 
+   //for (int kth = 0; kth < dims[0]; kth++) {
+   //   for (int ir = 0; ir < dims[2]; ir++) {
+   //      int ijk  = ir + dims[2]*(32 + (dims[1])*kth);
+   //      printf("%e  %e  %e  %e\n", rad_grid[ir], theta_grid[kth], rho_grid[ijk], vr_grid[ijk]);
+   //    }
+   //}
+   //for (int jph = 0; jph < dims[1]; jph++) {
+   //   for (int ir = 0; ir < dims[2]; ir++) {
+   //      int ijk  = ir + dims[2]*(jph + (dims[1])*(0));
+   //      printf("%e  %e  %e  %e\n", rad_grid[ir], phi_grid[jph], rho_grid[ijk], vr_grid[ijk]);
+   //    }
+   //}
   // printf("the first  element of the theta grid is %e \n", theta_grid[0] * 180 / M_PI);
   // printf("the second element of the theta grid is %e \n", theta_grid[1] * 180 / M_PI);
   // printf("the last element of the theta grid is %e \n", theta_grid[dims[0] - 1] * 180 / M_PI);
@@ -758,21 +810,20 @@ read_input_density_h5file(const char * ifname) {
    vp_interp.set_data(&(rad_grid[0]),&(phi_grid[0]),&(theta_grid[0]),
            &(vp_grid[0]),dims[2],dims[1],dims[0]);
 
-//for (double rr=1e9; rr<1e10; rr+=1e9) {
-//printf("vr_interp(%e,phi_grid[15],theta_grid[0]..[1].....[-2]..[-1])= %e  %e     %e  %e\n",
+//for (double rr=2.5e8; rr<5e8; rr+=1e7) {
+//printf("%e  %e  %e  %e  %e\n",
 //    rr,
 //    vr_interp(rr,phi_grid[15],theta_grid[0]),
 //    vr_interp(rr,phi_grid[15],theta_grid[1]),
-//    vr_interp(rr,phi_grid[15],theta_grid[dims[0]-2]),
-//    vr_interp(rr,phi_grid[15],theta_grid[dims[0]-1])
+//    vr_interp(rr,phi_grid[15],theta_grid[dims[0]]),
+//    vr_interp(rr,phi_grid[15],theta_grid[dims[0]+1])
 //    );
-//
 //}
-//for (double th=0; th<M_PI+0.1; th+=M_PI/20) {
-//printf("vr_interp(rad_grid[400],phi_grid[1/65], %fpi)  %e  %e\n",
-//    th/M_PI,
-//    vr_interp(rad_grid[400],phi_grid[1],th),
-//    vr_interp(rad_grid[400],phi_grid[dims[1]-1],th)
+//for (double th=0; th<M_PI+0.1; th+=M_PI/400) {
+//printf("%f  %e  %e\n",
+//    th,
+//    vr_interp(rad_grid[200],phi_grid[1],th),
+//    vr_interp(rad_grid[200],phi_grid[dims[1]-1],th)
 //    );
 //}
    //point_t rp {2e9,2e9,3e9};
@@ -825,8 +876,11 @@ read_input_density_h5file(const char * ifname) {
                ijkp = ir + dims[2]*(jp + dims[1]*kth);
                ijkm = ir + dims[2]*(jm + dims[1]*kth);
                drhodphi_grid[ijk] = (rho_grid[ijkp] - rho_grid[ijkm])/dphi;
-//if (jph == 30 && kth == 20) {
-//printf("%d  %12.5f  %14.7e %14.7e\n", ir, rad_grid[ir], rho_grid[ijk],  drhodr_grid[ijk]);
+//if (jph == 30 && kth == 68) {
+//printf("%d  %d  %12.5f  %14.7e %14.7e\n", kth, ir, rad_grid[ir], rho_grid[ijk],  vr_grid[ijk]);
+//}
+//if (jph == 30 && kth == 0) {
+//printf("%d  %d  %12.5f  %14.7e %14.7e\n", kth, ir, rad_grid[ir], rho_grid[ijk],  drhodr_grid[ijk]);
 //}
            }
        }
@@ -1262,7 +1316,11 @@ select() {
     spherical_mass_profile = mass_shell_density;
     spherical_drho_dr = drhodr_shell_density;
     spherical_density_scale = spherical_density_scale_shell;
-    shell_q = shell_rim_width;
+    // a negative value means "not specified": use the common rim width
+    shell_q1 = shell_inner_rim_width < 0. ? shell_rim_width
+                                          : shell_inner_rim_width;
+    shell_q2 = shell_outer_rim_width < 0. ? shell_rim_width
+                                          : shell_outer_rim_width;
     shell_h = shell_inner_radius;
     shell_al = shell_alpha;
     shell_init_coefficients();

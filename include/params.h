@@ -340,6 +340,22 @@ DECLARE_PARAM(bool, stop_boundaries, false)
 DECLARE_PARAM(bool, reflect_boundaries, false)
 #endif
 
+//- spherical reflective walls, applied in the leapfrog drift step during
+//  relaxation (iteration < relaxation_steps): particles are not allowed
+//  inside the inner wall or outside the outer wall
+#ifndef use_spherical_reflective_walls
+DECLARE_PARAM(bool, use_spherical_reflective_walls, false)
+#endif
+
+//- radii of the walls; a wall is switched off if its radius is zero (default)
+#ifndef inner_spherical_reflective_wall
+DECLARE_PARAM(double, inner_spherical_reflective_wall, 0.0)
+#endif
+
+#ifndef outer_spherical_reflective_wall
+DECLARE_PARAM(double, outer_spherical_reflective_wall, 0.0)
+#endif
+
 #ifndef periodic_boundary_x
 DECLARE_PARAM(bool, periodic_boundary_x, false)
 #endif
@@ -845,6 +861,16 @@ DECLARE_PARAM(double, shell_inner_radius, 0.2)
 DECLARE_PARAM(double, shell_rim_width, 0.25)
 #endif
 
+// in shell potential, widths of the inner and outer boundaries separately;
+// a negative value (default) means: use shell_rim_width
+#ifndef shell_inner_rim_width
+DECLARE_PARAM(double, shell_inner_rim_width, -1.0)
+#endif
+
+#ifndef shell_outer_rim_width
+DECLARE_PARAM(double, shell_outer_rim_width, -1.0)
+#endif
+
 // in shell potential, power-law index of the density in the body of the shell
 #ifndef shell_alpha
 DECLARE_PARAM(double, shell_alpha, 0.0)
@@ -909,7 +935,8 @@ DECLARE_PARAM(bool, equal_mass, true)
 // * 'parabolic' :spherically-symmetric parabolic shape, rho ~ rho0*(1 - r^2)
 // * 'mesa'      :constant density with a smooth parabolic fade-out on edge
 // * 'shell'     :hollow shell, rho ~ r^shell_alpha, with parabolic rims
-//                on both edges (see shell_inner_radius, shell_rim_width)
+//                on both edges (see shell_inner_radius, shell_rim_width,
+//                shell_inner_rim_width, shell_outer_rim_width)
 // * 'from file' :setup density from the input_density_file
 #ifndef density_profile
 DECLARE_STRING_PARAM(density_profile, "constant")
@@ -1293,6 +1320,18 @@ set_param(const std::string & param_name, const std::string & param_value) {
 
 #ifndef reflect_boundaries
   READ_BOOLEAN_PARAM(reflect_boundaries)
+#endif
+
+#ifndef use_spherical_reflective_walls
+  READ_BOOLEAN_PARAM(use_spherical_reflective_walls)
+#endif
+
+#ifndef inner_spherical_reflective_wall
+  READ_NUMERIC_PARAM(inner_spherical_reflective_wall)
+#endif
+
+#ifndef outer_spherical_reflective_wall
+  READ_NUMERIC_PARAM(outer_spherical_reflective_wall)
 #endif
 
 #ifndef periodic_boundary_x
@@ -1734,6 +1773,14 @@ set_param(const std::string & param_name, const std::string & param_value) {
 
 #ifndef shell_rim_width
   READ_NUMERIC_PARAM(shell_rim_width)
+#endif
+
+#ifndef shell_inner_rim_width
+  READ_NUMERIC_PARAM(shell_inner_rim_width)
+#endif
+
+#ifndef shell_outer_rim_width
+  READ_NUMERIC_PARAM(shell_outer_rim_width)
 #endif
 
 #ifndef shell_inner_radius
