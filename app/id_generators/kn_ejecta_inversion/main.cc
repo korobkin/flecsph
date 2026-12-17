@@ -138,8 +138,16 @@ main(int argc, char * argv[]) {
     //  printf("the radius before inversion: %12.5e \n",r);
      double theta = atan2(sqrt(x*x+y*y),z);
      double phi = atan2(y,x);
-     // new radial coord
-     double r_dag = sphere_radius + ((r-sphere_radius)/(flow_velocity*C_LIGHT_CGS))*vr;
+     // new radial coord: the inflow (r > R_b) is laid out with the constant
+     // flow_velocity, so a parcel at r crosses R_b after (r - R_b)/v_flow and
+     // has to start at R_b + vr (r - R_b)/v_flow to cross it at that time with
+     // its own velocity vr. For r <= R_b (matter outside R_b after the
+     // inversion, e.g. an inverted Parker-wind segment) the relaxed radius
+     // already is the inverse of the physical position: no remap. Both
+     // branches give R_b at r = R_b.
+     double r_dag = (r > sphere_radius)
+       ? sphere_radius + ((r-sphere_radius)/(flow_velocity*C_LIGHT_CGS))*vr
+       : r;
      // printf("the adjusted radius before inversion: %12.5e \n",r_dag);
 
      //step 4: perform spherical inversion
