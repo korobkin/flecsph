@@ -876,6 +876,15 @@ DECLARE_PARAM(double, shell_outer_rim_width, -1.0)
 DECLARE_PARAM(double, shell_alpha, 0.0)
 #endif
 
+// in the "parker_shell" profile: outer end of the Parker-wind segment in
+// units of the sonic radius, R_p/r_c (> R_b/r_c; R_p beyond the sonic point
+// for a supersonic outer edge); r_c = G M/(2 v_c^2), with
+// G = gravitational_constant, M = extforce_central_mass and
+// v_c^2 = pressure_initial/rho_initial
+#ifndef parker_extent_over_sonic
+DECLARE_PARAM(double, parker_extent_over_sonic, 2.0)
+#endif
+
 // gravitational acceleration constant on Earth
 #ifndef gravity_acceleration_constant
 DECLARE_PARAM(double, gravity_acceleration_constant, 9.81)
@@ -937,6 +946,11 @@ DECLARE_PARAM(bool, equal_mass, true)
 // * 'shell'     :hollow shell, rho ~ r^shell_alpha, with parabolic rims
 //                on both edges (see shell_inner_radius, shell_rim_width,
 //                shell_inner_rim_width, shell_outer_rim_width)
+// * 'parker_shell' :"shell" with the inner rim replaced by an inverted
+//                isothermal Parker-wind segment and a parabolic buffer:
+//                relaxation profile for an inflow test with a steady wind
+//                outside R_b = (shell_inner_radius + q1)*sphere_radius
+//                (see parker_extent_over_sonic and density_profiles.h)
 // * 'from file' :setup density from the input_density_file
 #ifndef density_profile
 DECLARE_STRING_PARAM(density_profile, "constant")
@@ -1799,6 +1813,10 @@ set_param(const std::string & param_name, const std::string & param_value) {
 
 #ifndef shell_alpha
   READ_NUMERIC_PARAM(shell_alpha)
+#endif
+
+#ifndef parker_extent_over_sonic
+  READ_NUMERIC_PARAM(parker_extent_over_sonic)
 #endif
 
 #ifndef gravity_acceleration_constant

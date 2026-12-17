@@ -35,6 +35,7 @@
 #include "user.h"
 #include "math.h"
 #include <boost/algorithm/string.hpp>
+#include <algorithm>
 #include <math.h>
 #include <stdlib.h>
 #include "lane_emden.h"
@@ -73,6 +74,18 @@ static double shell_am, shell_bm; // inner rim parabola coefficients
 static double shell_ap, shell_bp; // outer rim parabola coefficients
 static double shell_ma, shell_mb; // enclosed mass at the rim joints
 static double shell_gmq;          // outer rim mass antiderivative at r = 1-q2
+
+// constants for the "parker_shell" profile (see rho_parker_shell_density)
+static double pshell_rho0;           // normalization to unit mass
+static double pshell_h, pshell_xp;   // hole edge, inner end of Parker segment
+static double pshell_xb, pshell_q2;  // body joint (= R_b/R), outer rim width
+static double pshell_al;             // power-law index in the body
+static double pshell_sb, pshell_ub;  // R_b/r_c and v(R_b)/v_c of the wind
+static double pshell_am, pshell_bm;  // inner buffer parabola coefficients
+static double pshell_ap, pshell_bp;  // outer rim parabola coefficients
+static double pshell_ma, pshell_mb, pshell_mc; // enclosed mass at x_p, x_b, 1-q2
+static double pshell_gmq;            // outer rim mass antiderivative at 1-q2
+static std::vector<double> pshell_xgrid, pshell_mgrid; // mass of the Parker segment
 
 // tabulated density profiles
 static std::vector<double> rad_grid;
@@ -470,6 +483,298 @@ spherical_density_scale_shell(const double r) {
 
 
 /**
+ * @brief  "parker_shell": the "shell" profile in which the inner rim is
+ *         replaced by an inverted segment of an isothermal Parker wind and a
+ *         parabolic buffer. It is the relaxation profile, in the unfolded
+ *         radius, for an inflow test in which the steady wind already fills
+ *         R_b <= r <= R_p at t = 0 (R_p beyond the sonic point), see
+ *         notebooks/density_inversion_parker_wind.ipynb in the kn_ejecta
+ *         setup. With x = r/R (R = sphere_radius):
+ *
+ *                / 0                              if x < h;
+ *                | am*s^2 + bm*s                  if h <= x < x_p,  s = x - h;
+ *  rho(x) = rho0 <  x_b^alpha (x_b/x)^4 u_b/u(x)  if x_p <= x < x_b;
+ *                | x^alpha                        if x_b <= x < 1 - q2;
+ *                | ap*t^2 + bp*t                  if 1 - q2 <= x < 1, t = x - 1;
+ *                \ 0                              if 1 <= x.
+ *
+ *  - x_b = h + q1 = R_b/R is the extraction radius (q1 = inner rim width of
+ *    the shell parameters, here the inner buffer plus the Parker segment);
+ *  - the segment x_p <= x < x_b is the steady Parker wind between R_b and
+ *    R_p = k r_c (k = parker_extent_over_sonic), inverted about R_b,
+ *    rho~(x) = rho_P(R_b^2/r) (R_b/r)^6, so that x_p = x_b R_b/R_p; with
+ *    rho_P ~ 1/(r^2 u) this gives the expression above. u = v/v_c solves
+ *       u^2 - ln u^2 = 4 ln s + 4/s - 3,   s = r_wind/r_c = s_b x_b/x,
+ *    on the transonic branch (u < 1 for s < 1, u > 1 for s > 1), with
+ *    s_b = R_b/r_c and u_b = u(s_b); the sonic radius is r_c = G M/(2 v_c^2),
+ *    with G = gravitational_constant, M = extforce_central_mass and the
+ *    isothermal v_c^2 = pressure_initial/rho_initial (P = rho v_c^2);
+ *  - the value is continuous at x_b, the slope is not (it is the kink of
+ *    the Parker wind at R_b, -6 - dln rho_P/dln r vs. alpha);
+ *  - the buffer and the outer rim are parabolas tangent to the neighbouring
+ *    segment and vanishing at x = h and x = 1 (as for "shell").
+ * The Parker segment needs h < x_p < x_b, i.e. R_b < R_p < R_b^2/(h R).
+ * rho_initial is the density scale as for "shell": rho = rho_initial x^alpha
+ * in the body.
+ */
+
+/**
+ * @brief  transonic isothermal Parker wind: u = v/v_c at s = r/r_c, and
+ *         D = d ln u/d ln s
+ */
+void
+parker_wind_u(const double s, double & u, double & D) {
+  assert(s > 0.0);
+  if(fabs(s - 1.) < 1e-6) { // sonic point: u = 1, du/ds = 1
+    u = 1.;
+    D = 1.;
+    return;
+  }
+  const double C = 4. * log(s) + 4. / s - 3.; // >= 1, = 1 at s = 1
+  if(s < 1.) {
+    // subsonic: g(y) = e^{2y} - 2y - C, y = ln u in [y_lo, 0], decreasing
+    double ylo = -0.5 * C, yhi = 0.0, y = ylo;
+    for(int it = 0; it < 200; ++it) {
+      const double g = exp(2. * y) - 2. * y - C, dg = 2. * exp(2. * y) - 2.;
+      if(g > 0.)
+        ylo = y;
+      else
+        yhi = y;
+      double yn = y - g / dg;
+      if(not(yn > ylo and yn < yhi))
+        yn = 0.5 * (ylo + yhi);
+      if(fabs(yn - y) < 1e-15 * (1. + fabs(y))) {
+        y = yn;
+        break;
+      }
+      y = yn;
+    }
+    u = exp(y);
+  }
+  else {
+    // supersonic: g(u) = u^2 - 2 ln u - C, u in [1, sqrt(C) + 2], increasing
+    double ulo = 1.0, uhi = sqrt(C) + 2., uu = sqrt(C) + 1.;
+    for(int it = 0; it < 200; ++it) {
+      const double g = SQ(uu) - 2. * log(uu) - C, dg = 2. * uu - 2. / uu;
+      if(g < 0.)
+        ulo = uu;
+      else
+        uhi = uu;
+      double un = uu - g / dg;
+      if(not(un > ulo and un < uhi))
+        un = 0.5 * (ulo + uhi);
+      if(fabs(un - uu) < 1e-15 * uu) {
+        uu = un;
+        break;
+      }
+      uu = un;
+    }
+    u = uu;
+  }
+  D = 2. * (1. - 1. / s) / (SQ(u) - 1.);
+}
+
+/**
+ * @brief  shape of the inverted Parker segment and its derivative (rho0 = 1)
+ */
+void
+pshell_parker_segment(const double x, double & f, double & df) {
+  double u, D;
+  parker_wind_u(pshell_sb * pshell_xb / x, u, D);
+  f = pow(pshell_xb, pshell_al) * SQ(SQ(pshell_xb / x)) * pshell_ub / u;
+  df = f * (D - 4.) / x; // d ln u/dx = -D/x
+}
+
+/**
+ * @brief  mass helpers of the rim parabolas: antiderivatives of
+ *         x^2 (a s^2 + b s), s = x - x0, in s
+ */
+double
+pshell_rim_mass(const double x0, const double a, const double b,
+  const double s) {
+  return ((a / 5.) * s * SQ(SQ(s)) + ((b + 2. * x0 * a) / 4.) * SQ(SQ(s)) +
+          ((2. * x0 * b + SQ(x0) * a) / 3.) * CU(s) + (SQ(x0) * b / 2.) * SQ(s));
+}
+
+/**
+ * @brief  precompute the parker_shell constants from the parameters
+ */
+void
+pshell_init_coefficients() {
+  using namespace param;
+  const double R = sphere_radius,
+               h = shell_inner_radius,
+               q1 = shell_inner_rim_width < 0. ? shell_rim_width
+                                               : shell_inner_rim_width,
+               q2 = shell_outer_rim_width < 0. ? shell_rim_width
+                                               : shell_outer_rim_width,
+               al = shell_alpha, k = parker_extent_over_sonic;
+  pshell_h = h;
+  pshell_q2 = q2;
+  pshell_al = al;
+  pshell_xb = h + q1;
+
+  // sonic radius of the isothermal wind
+  const double vc2 = pressure_initial / rho_initial,
+               r_c = gravitational_constant * extforce_central_mass / (2. * vc2);
+  pshell_sb = pshell_xb * R / r_c;
+  double D;
+  parker_wind_u(pshell_sb, pshell_ub, D);
+  pshell_xp = pshell_xb * pshell_sb / k; // x_b R_b/R_p
+
+  const double b = 1. - q2;
+  if(not(h >= 0. and q2 >= 0. and pshell_xb <= b + 1e-12 and r_c > 0.
+         and pshell_xp > h and pshell_xp < pshell_xb)) {
+    log_one(error) << "parker_shell profile: invalid geometry: h = " << h
+                   << ", x_p = " << pshell_xp << ", x_b = h + q1 = "
+                   << pshell_xb << ", 1 - q2 = " << b << ", r_c = " << r_c
+                   << " cm (need 0 <= h < x_p < x_b <= 1 - q2, i.e. "
+                   << "R_b < R_p = parker_extent_over_sonic*r_c < R_b^2/(h R))"
+                   << std::endl;
+    assert(false);
+  }
+
+  // inner buffer: tangent to the Parker segment at x_p, zero at h
+  const double w1 = pshell_xp - h;
+  double fa, dfa;
+  pshell_parker_segment(pshell_xp, fa, dfa);
+  pshell_am = (w1 * dfa - fa) / SQ(w1);
+  pshell_bm = (2. * fa - w1 * dfa) / w1;
+
+  // outer rim: tangent to x^alpha at 1 - q2, zero at 1
+  pshell_ap = pshell_bp = 0.0;
+  if(q2 > 0.0) {
+    const double fb = pow(b, al), dfb = al * pow(b, al - 1.);
+    pshell_ap = -(fb + q2 * dfb) / SQ(q2);
+    pshell_bp = -(2. * fb + q2 * dfb) / q2;
+  }
+
+  // enclosed mass (rho0 = 1): buffer analytic, Parker segment tabulated
+  // (geometric grid, Simpson on each pair of intervals), body and rim analytic
+  pshell_ma = 4. * M_PI * pshell_rim_mass(h, pshell_am, pshell_bm, w1);
+  const int N = 4000; // even
+  pshell_xgrid.resize(N + 1);
+  pshell_mgrid.resize(N + 1);
+  const double lq = log(pshell_xb / pshell_xp) / N;
+  auto dm = [](const double x) {
+    double f, df;
+    pshell_parker_segment(x, f, df);
+    return 4. * M_PI * SQ(x) * f;
+  };
+  for(int i = 0; i <= N; ++i)
+    pshell_xgrid[i] = pshell_xp * exp(lq * i);
+  pshell_xgrid[N] = pshell_xb;
+  pshell_mgrid[0] = 0.0;
+  for(int i = 1; i <= N; ++i) { // Simpson on [x_{i-1}, x_i]
+    const double x0 = pshell_xgrid[i - 1], x1 = pshell_xgrid[i],
+                 xm = 0.5 * (x0 + x1);
+    pshell_mgrid[i] = pshell_mgrid[i - 1]
+                    + (x1 - x0) / 6. * (dm(x0) + 4. * dm(xm) + dm(x1));
+  }
+  pshell_mb = pshell_ma + pshell_mgrid[N];
+  const double p = al + 3.;
+  pshell_mc = pshell_mb + 4. * M_PI * ((fabs(p) < 1e-12) ? log(b / pshell_xb)
+                          : (pow(b, p) - pow(pshell_xb, p)) / p);
+  pshell_gmq = pshell_rim_mass(1., pshell_ap, pshell_bp, -q2);
+
+  // report, and compare with the flux velocity at R_b
+  const double c_light = 2.99792458e10, // [cm/s]
+               v_b = sqrt(vc2) * pshell_ub;
+  log_one(info) << "parker_shell: r_c = " << r_c << " cm, v_c = " << sqrt(vc2)
+                << " cm/s, R_b = " << pshell_xb * R << " cm (R_b/r_c = "
+                << pshell_sb << "), R_p = " << k * r_c << " cm" << std::endl;
+  log_one(info) << "parker_shell: x_hole = " << h << ", x_p = " << pshell_xp
+                << ", x_b = " << pshell_xb << ", 1 - q2 = " << b
+                << "; v(R_b) = " << v_b << " cm/s = " << v_b / c_light
+                << " c (Mach " << pshell_ub << ")" << std::endl;
+  if(fabs(v_b / (flow_velocity * c_light) - 1.) > 1e-2)
+    log_one(warn) << "parker_shell: the Parker velocity at R_b, "
+                  << v_b / c_light << " c, differs from flow_velocity = "
+                  << flow_velocity << " c" << std::endl;
+}
+
+double
+rho_parker_shell_density(const double x) {
+  assert(gdimension == 3);
+  const double small_eps = 1e-4;
+  double rho = 0.0;
+  if(x < pshell_h)
+    rho = 0.0;
+  else if(x < pshell_xp) {
+    const double s = x - pshell_h;
+    rho = pshell_am * SQ(s) + pshell_bm * s;
+  }
+  else if(x < pshell_xb) {
+    double df;
+    pshell_parker_segment(x, rho, df);
+  }
+  else if(x < 1. - pshell_q2)
+    rho = pow(x, pshell_al);
+  else if(x < 1. - small_eps) {
+    const double t = x - 1.;
+    rho = pshell_ap * SQ(t) + pshell_bp * t;
+  }
+  return rho * pshell_rho0;
+}
+
+double
+drhodr_parker_shell_density(const double x) {
+  assert(gdimension == 3);
+  const double small_eps = 1e-4;
+  double drhodr = 0.0;
+  if(x < pshell_h)
+    drhodr = 0.0;
+  else if(x < pshell_xp)
+    drhodr = 2. * pshell_am * (x - pshell_h) + pshell_bm;
+  else if(x < pshell_xb) {
+    double f;
+    pshell_parker_segment(x, f, drhodr);
+  }
+  else if(x < 1. - pshell_q2)
+    drhodr = (pshell_al == 0.0) ? 0.0 : pshell_al * pow(x, pshell_al - 1.);
+  else if(x < 1. - small_eps)
+    drhodr = 2. * pshell_ap * (x - 1.) + pshell_bp;
+  return drhodr * pshell_rho0;
+}
+
+double
+mass_parker_shell_density(const double x) {
+  assert(gdimension == 3);
+  const double small_eps = 1e-4;
+  double mass = 0.0;
+  if(x < pshell_h)
+    mass = 0.0;
+  else if(x < pshell_xp)
+    mass = 4. * M_PI * pshell_rim_mass(pshell_h, pshell_am, pshell_bm,
+                                       x - pshell_h);
+  else if(x < pshell_xb) { // linear interpolation in the tabulated mass
+    const auto & xg = pshell_xgrid;
+    const int i = std::min<int>(
+      std::upper_bound(xg.begin(), xg.end(), x) - xg.begin(), xg.size() - 1);
+    const double w = (x - xg[i - 1]) / (xg[i] - xg[i - 1]);
+    mass = pshell_ma + (1. - w) * pshell_mgrid[i - 1] + w * pshell_mgrid[i];
+  }
+  else if(x < 1. - pshell_q2) {
+    const double p = pshell_al + 3.;
+    mass = pshell_mb + 4. * M_PI * ((fabs(p) < 1e-12) ? log(x / pshell_xb)
+                       : (pow(x, p) - pow(pshell_xb, p)) / p);
+  }
+  else {
+    const double xx = (x > 1. - small_eps) ? (1. - small_eps) : x;
+    mass = pshell_mc + 4. * M_PI
+         * (pshell_rim_mass(1., pshell_ap, pshell_bp, xx - 1.) - pshell_gmq);
+  }
+  return mass * pshell_rho0;
+}
+
+double
+spherical_density_scale_parker_shell(const double x) {
+  assert(gdimension == 3);
+  return pshell_rho0;
+}
+
+
+/**
  * @brief  kilonova spherical-ejecta density
  * @param  r     - spherical radius
  */
@@ -583,7 +888,11 @@ drhodr_sharp_spherical(const double r) {
 /**
  * @brief  read the density input file
  * @param  ifname - 4-column ASCII file: 1:r 2:rho 3:m 4:drho/dr
- *                  possibly with a header with lines starting with '#'
+ *                  possibly with a header with lines starting with '#';
+ *                  further columns are ignored. Radii are in units of
+ *                  sphere_radius; the ID generators and the icosahedral
+ *                  lattice assume unit total mass, m(1) = 1, and the
+ *                  density scale is max(rho) (rho_initial = maximal density)
  */
 void
 read_input_density_file(const char * ifname) {
@@ -626,11 +935,11 @@ read_input_density_file(const char * ifname) {
        line.find_first_not_of(' ') == string::npos)
       continue;
     rad_grid[ln] = std::stod(line, &sz1);
-    rho_grid[ln] = std::stof(line.substr(sz1), &sz2);
+    rho_grid[ln] = std::stod(line.substr(sz1), &sz2);
     sz1 += sz2;
-    mass_grid[ln] = std::stof(line.substr(sz1), &sz2);
+    mass_grid[ln] = std::stod(line.substr(sz1), &sz2);
     sz1 += sz2;
-    drhodr_grid[ln] = std::stof(line.substr(sz1));
+    drhodr_grid[ln] = std::stod(line.substr(sz1));
 
     ln++;
   }
@@ -1271,6 +1580,18 @@ spherical_density_scale_default(double r) {
 }
 
 /**
+ * @brief  density scale of a tabulated 1D profile: the maximum of the table.
+ *         The default, rho(0), vanishes for a profile with a hole (e.g. a
+ *         shell), and the scale divides the profile in the density support
+ *         and in the ID generators. For a star, max(rho) = rho(0) as before.
+ *         With a unit-mass table, rho_initial is the maximal density.
+ */
+double
+spherical_density_scale_data_grid(double r) {
+  return *std::max_element(rho_grid.begin(), rho_grid.end());
+}
+
+/**
  * @brief      Density profile selector
  */
 void
@@ -1330,6 +1651,23 @@ select() {
     log_one(info) << "supported mass = "
                   << rho_initial/shell_rho0*CU(sphere_radius) << std::endl;
   }
+  else if(boost::iequals(str_profile, "parker_shell")) {
+    spherical_density_profile = rho_parker_shell_density;
+    spherical_mass_profile = mass_parker_shell_density;
+    spherical_drho_dr = drhodr_parker_shell_density;
+    spherical_density_scale = spherical_density_scale_parker_shell;
+    pshell_init_coefficients();
+    pshell_rho0 = 1.;
+    pshell_rho0 = 1./spherical_mass_profile(1.); // normalize to unit mass
+    const double M_tot = rho_initial/pshell_rho0*CU(sphere_radius);
+    log_one(info) << "parker_shell: rho0 = " << pshell_rho0
+                  << ", supported mass = " << M_tot << std::endl;
+    log_one(info) << "parker_shell: mass of buffer, Parker segment, body, "
+                  << "outer rim = " << pshell_ma*pshell_rho0*M_tot << ", "
+                  << (pshell_mb - pshell_ma)*pshell_rho0*M_tot << ", "
+                  << (pshell_mc - pshell_mb)*pshell_rho0*M_tot << ", "
+                  << (1. - pshell_mc*pshell_rho0)*M_tot << std::endl;
+  }
   else if(boost::iequals(str_profile, "kn_ejecta")) {
     spherical_density_profile = rho_kn_ejecta;
     spherical_mass_profile = mass_kn_ejecta;
@@ -1368,6 +1706,7 @@ exit(0);
         spherical_density_profile = rho_from_data_grid;
         spherical_mass_profile = mass_from_data_grid;
         spherical_drho_dr = drhodr_from_data_grid;
+        spherical_density_scale = spherical_density_scale_data_grid;
     }
 //for (double x = 0; x < 1.0; x += 0.01) {
 //  printf ("%6.2f  %13.7e  %13.7e  %14.7e\n", x,
