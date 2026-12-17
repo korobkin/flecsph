@@ -1,20 +1,9 @@
 ![logo](doc/flecsph_logo_bg.png)
 
-[![Build Status](https://travis-ci.com/laristra/flecsph.svg?branch=master)](https://travis-ci.com/laristra/flecsph)
-[![codecov.io](https://codecov.io/github/laristra/flecsph/coverage.svg?branch=master)](https://codecov.io/github/laristra/flecsph?branch=master)
-<!---
-[![Quality Gate](https://sonarqube.com/api/badges/gate?key=flecsph%3A%2Fmaster)](https://sonarqube.com/dashboard?id=flecsph%3A%2Fmaster)
---->
-
 # Introduction 
 
 FleCSPH is a multi-physics compact application for tree-based particle methods. In particular, FleCSPH implements a smoothed-particle hydrodynamics (SPH) solver for the solution of Lagrangian problems in astrophysics and cosmology. FleCSPH includes support for gravitational forces using the fast multipole method (FMM). It uses MPI for distributed-memory parallelism and an internal octree data structure for neighbor finding and gravity.
 
-
-This project implements smoothed particles hydrodynamics (SPH) method of
-simulating fluids and gases.
-Currently, particle affinity and gravitation is handled using the parallel
-implementation of the octree data structure.
 
 We provide several examples of physics problems in 1D, 2D and 3D:
 
@@ -26,294 +15,94 @@ We provide several examples of physics problems in 1D, 2D and 3D:
 - Rayleigh-Taylor instability setup;
 - airfoil flow in a wind tunnel.
 
-# Building FleCSPH with Spack
+# Installation
 
-FleCSPH can now be installed as a Spack package. 
-
-In order to install FleCSPH on your machine using spack, follow these steps.
-These instructions work for Darwin -- please modify them as necessary for your machine.
-
-1. Clone the spack git repository and load spack environment:
-```sh
-  git clone https://github.com/spack/spack.git
-  source $HOME/src/spack/share/spack/setup-env.sh 
-```
-
-2. Use the following command to install the Linux `module` utility:
-```sh
-  spack install environment-modules
-```
-
-3. Clone FleCSPH; purge modules and load `cmake` and GCC compilers (>8.2 version is required).
-```sh
-  git clone git@gitlab.lanl.gov:laristra/flecsph
-  cd flecsph
-  module purge
-  module load cmake/3.17.0 gcc/9.3.0
-```
-
-4. Modify `spack` configuration files, `~/.spack/linux/compilers.yaml` and 
-`~/.spack/linux/packages.yaml` to point to the correct version of `cmake`, 
-`gcc` and MPI (`openmpi` on Darwin is preferred).
-
-File `~/.spack/linux/compilers.yaml`:
-```yaml
-compilers:
-- compiler:
-    spec: gcc@9.3.0
-    paths:
-      cc: /projects/opt/x86_64/gcc/9.3.0/bin/gcc
-      cxx: /projects/opt/x86_64/gcc/9.3.0/bin/g++
-      f77: /projects/opt/x86_64/gcc/9.3.0/bin/gfortran
-      fc: /projects/opt/x86_64/gcc/9.3.0/bin/gfortran
-    flags: {}
-    operating_system: centos7
-    target: x86_64
-    modules: []
-    environment: {}
-    extra_rpaths: []
-```
-
-File `~/.spack/linux/packages.yaml`:
-```yaml
-packages:
-    cmake:
-        modules:
-            cmake@3.17.0: cmake/3.17.0
-    mpich:
-        modules:
-            mpich@3.2.1-gcc_8.2.0: mpich-slurm/3.2.1-gcc_8.2.0
-    openmpi:
-        modules:
-            openmpi@4.0.3: openmpi/4.0.3-gcc_9.3.0
-    all:
-        compiler: [gcc@9.3.0]
-        providers:
-            cmake: [cmake@3.17.0]
-            mpi: [openmpi@4.0.3]
-```
-
-5. Finally, run FleCSPH installation:
-```sh
-spack install flecsph %gcc@9.3.0 ^openmpi@4.0.3
-```
-This will take advantage of the existing modules, build all the missing dependencies (such as `google-test`), compile and install FleCSPH. 
-
-6. In order to use FleCSPH executables, simply run: 
-```{engine=sh}
-spack load flecsph 
-```
-You will then have access to the generators and the drivers: 
-- sodtube\_[123]d\_generator, sedov\_[123]d\_generator...
-- hydro\_[123]d, newtonian\_3d, wvt\_[123]d...
-
-Sample parameter files and the intial data can be found in the `data` subdirectory.
-
-
-## Installation with Spack in the development workflow
-
-If you have downloaded FleCSPH from github and working on a development branch, it is
-convenient to use spack to automatically handle the dependencies:
-
-1. -5. Follow the steps 1-5 above to install FleCSPH with spack. 
-This will ensure that all the dependencies are satisfied.
-
-6. To inspect the dependencies:
-```sh
-spack module tcl loads --dependencies flecsph
-```
-
-7. Load the FleCSPH dependencies installed by spack into the ``bash`` environment:
-```{engine=sh}
-source <(spack module tcl loads --dependencies flecsph)
-```
-Unload FleCSPH itself as you will be using your own custom built version:
-```{engine=sh}
-module unload $(spack module tcl find flecsph)
-```
-Inspect your module environment to make sure dependencies have been loaded:
-```{engine=sh}
-module list
-```
-
-8. You can now build your development version with cmake as described below, 
-skipping all the dependencies.
-cmake should find all the dependencies from what you loaded with spack:
-```{engine=sh}
-mkdir build; cd build
-cmake .. \
-    -DCMAKE_BUILD_TYPE=debug -DENABLE_UNIT_TESTS=ON   \
-    -DENABLE_DEBUG=OFF       -DLOG_STRIP_LEVEL=1
-make -j
-make test
-```
-
-9. It is convenient to create a shell script which loads all precompiled 
-modules before working on FleCSPH development.
-```sh
-echo "# Loads FleCSPH environment" > load_flecsph_env.sh
-echo "module purge"                           >> load_flecsph_env.sh
-echo "module load cmake/3.17.0 gcc/9.3.0"     >> load_flecsph_env.sh
-spack module tcl loads --dependencies flecsph >> load_flecsph_env.sh
-```
-Then, you can run `source load_flecsph_env.sh` to load the dependencies.
-
-## Precompiled modules on yellow / turquoise clusters
-
-There are precompiled dependency modules both in project directories on 
-turquoise and yellow clusters. You can preload them and skip compiling 
-the dependencies:
-
-1. Source the file with modules on which FleCSPH depends (compiled with GCC/8.3.0 and OpenMPI/2.1.2):
-  
-```{engine=sh} 
-    # On yellow clusters, snow or grizzly:   
-    ssh sn-fey    # or #    ssh gr-fey
-    module purge
-    source /usr/projects/packages/flecsph/snow_env_gcc-9.2.0_openmpi-3.1.5
-
-    # On turquoise clusters badger or grizzly:
-    ssh ba-fe     # or #    ssh gr-fe
-    module purge
-    source /usr/projects/packages/flecsph/env_gcc-8.3.0_openmpi-2.1.2.sh
-``` 
-         
-2. Change to your FleCSPH development directory and start configuring:
-```{engine=sh}          
-    cd flecsph/build
-    ccmake .. -DCMAKE_BUILD_TYPE=debug -DENABLE_UNIT_TESTS=ON -DENABLE_DEBUG=OFF -DLOG_STRIP_LEVEL=1
-```
-               
-3. In ccmake interface, press 't' and correct the flags `MPI_CXX_LINK_FLAGS` and `MPI_C_LINK_FLAGS`: 
-   replace
-```{engine=sh}                
-   -Wl,-rpath -Wl,/usr/lib64
-```                      
-   with
-```{engine=sh}                
-   -Wl,-rpath -Wl,/usr/projects/hpcsoft/toss3/common/x86_64/gcc/8.3.0/lib64 
-```
-   Save and exit.
-
-4. Compile and test your build:
-```{engine=sh}
-   make -j
-   make test
-```
-
-## Spack mirrors in the project space on yellow and turquoise
-
-If you want to compile your own Spack modules on Yellow or Turquoise, where 
-access to some Internet repositories is restricted, you can use these shared 
-mirrors:
-```{engine=sh}
- - on yellow: /usr/projects/packages/flecsph/spack_mirror
- - on turquoise: /turquoise/usr/projects/nsmergers/spack/mirror
-```
-
-To use mirrors, login to turquoise or yellow and add the mirrors:
- - on yellow: `spack mirror add yellow_mirror file:///usr/projects/packages/flecsph/spack_mirror`
- - on turquoise: `spack mirror add turq_mirror file:///turquoise/usr/projects/nsmergers/spack/mirror`
-
-Mirror directories contain tarballs for various packages. With mirrors added, Spack will resort 
-to those tarballs if it cannot reach their standard location on the Internet.
-Mirrors are open for writing within the group 'nsmergers'. If some packages are missing, 
-you can copy them to the mirrors as described 
-[here](https://spack.readthedocs.io/en/latest/mirrors.html).
-
-
-
-# Building FleCSPH manually
-
-FleCSPH can be installed anywhere in your system; to be particular, below we
-assume that all repositories are downloaded in FLECSPH root directory `${HOME}/FLECSPH`.
-
-## Suggested directory structure
-
-We recommend to use an isolated installation of FleCSPH with the software and all its
-dependencies in a separate directory, with the following directory structure:
-
-```{engine=sh}
-  ${HOME}/FLECSPH
-  ├── flecsph
-  │   ├── build
-  │   └── third-party-libraries
-  └── local
-      ├── bin
-      ├── include
-      ├── lib
-      ├── lib64
-      └── share
-```
-
-Below we use `${HOME}/FLECSPH/local` for an installation directory.
-Make sure to set your CMAKE prefix to this location:
-
-    % export CMAKE_PREFIX_PATH=${HOME}/FLECSPH/local
+FleCSPH builds with CMake against a handful of standard libraries
+(this is based on the noflecsi branch).
 
 ## Prerequisites
 
-You will need the following tools:
+- C++17 compiler with OpenMP (a recent GCC or Clang);
+- CMake >= 3.15;
+- MPI (OpenMPI or MPICH);
+- HDF5 **built with MPI** (parallel HDF5): FleCSPH writes its output with MPI-IO;
+- GSL;
+- Boost (headers, plus `program_options`, `atomic`, `filesystem`, `regex`, `system`);
+- GoogleTest (only for the unit tests, `-DENABLE_UNIT_TESTS=ON`, the default);
+- Python 3 with `numpy`, `h5py`, `scipy` and `matplotlib` for the tools in `tools/`.
 
-- C++17 - capable compiler, such as gcc version >= 7;
-- git version > 2.14;
-- MPI libraries, compiled with the gcc compiler above and multithread support
-  (`--enable-mpi-thread-multiple` for OpenMPI and
-   `--enable-threads=multiple` for MPICH);
-- cmake version > 3.7;
-- boost library version > 1.59;
-- Python version > 2.7.
-- HDF5 compiled with parallel flag version > 1.8
-- GSL library
-
-## FleCSPH
-
-Clone the master branch from the FleCSPH git repo:
-```{engine=sh}
-   cd $HOME/FLECSPH
-   git clone --recursive git@github.com:laristra/flecsph.git
-```    
-
-### Building FleCSPH
-
-Configure command:
-
-```{engine=sh}
-   # in ${HOME}/FLECSPH/build:
-   export CMAKE_PREFIX_PATH=${HOME}/FLECSPH/local
-   cmake .. \
-       -DCMAKE_BUILD_TYPE=debug \
-       -DENABLE_UNIT_TESTS=ON   \
-       -DENABLE_DEBUG=OFF       \
-       -DLOG_STRIP_LEVEL=1
+On Ubuntu / Debian all of these come from the package manager:
+```sh
+sudo apt install build-essential cmake git \
+    libopenmpi-dev openmpi-bin libhdf5-openmpi-dev libgsl-dev \
+    libboost-program-options-dev libboost-atomic-dev libboost-filesystem-dev \
+    libboost-regex-dev libboost-system-dev libgtest-dev \
+    python3-numpy python3-h5py python3-scipy python3-matplotlib
 ```
 
-Build and install:
+On macOS, install the Xcode command line tools and [Homebrew](https://brew.sh),
+then the dependencies:
+```sh
+xcode-select --install
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+brew install cmake git open-mpi hdf5-mpi gsl boost googletest libomp
+```
+Apple's Clang has no OpenMP of its own: it uses `libomp` from Homebrew, which
+has to be pointed to when configuring (see [Building](#building)):
+```sh
+cmake .. -DCMAKE_BUILD_TYPE=Release -DLOG_STRIP_LEVEL=1 \
+         -DOpenMP_ROOT=$(brew --prefix libomp)
+```
+Note that `hdf5-mpi` replaces the serial `hdf5` formula; uninstall `hdf5` first
+if it is present. The Homebrew Python is externally managed, so install the
+Python packages for the tools in a virtual environment:
+```sh
+python3 -m venv ~/venv/flecsph && source ~/venv/flecsph/bin/activate
+pip install numpy h5py scipy matplotlib
+```
 
-    % make -j install
+If some libraries are installed elsewhere (e.g. your own parallel HDF5 build
+or environment modules), add their prefixes to `CMAKE_PREFIX_PATH`:
+```sh
+export CMAKE_PREFIX_PATH=$HOME/local/hdf5:$HOME/local/gsl:$CMAKE_PREFIX_PATH
+```
 
+## Building
 
-### Building FleCSPH on various architectures
-Architecture-/machine-specific notes for building FleCSPH are collected in
-[doc/machines](https://github.com/laristra/flecsph/tree/master/doc/machines).
-If you succeeded in compiling and running FleCSPH on new architectures,
-please do not hesitate to share your recipe.
-We appreciate user contributions.
+```sh
+git clone git@github.com:laristra/flecsph.git
+cd flecsph
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DLOG_STRIP_LEVEL=1
+make -j
+make test        # optional; needs GoogleTest
+```
+Useful CMake options:
+- `-DCMAKE_BUILD_TYPE=Release|Debug` (default `Release`);
+- `-DENABLE_UNIT_TESTS=OFF` to skip the tests and the GoogleTest dependency;
+- `-DLOG_STRIP_LEVEL=N` to compile out log messages below level N (see [Logs](#logs)).
+
+The executables are placed in `build/app/id_generators/` (initial data
+generators, `*_[123]d_generator`) and `build/app/drivers/` (evolution drivers
+`hydro_[123]d`, `newtonian_3d`, `wvt_[23]d`, ...). `make install` copies them
+to `${CMAKE_INSTALL_PREFIX}/bin`.
 
 # Running FleCSPH applications
-Current FleCSPH contains several initial data generators and two evolution
-drivers: `hydro` and `newtonian`. Initial data generators are located in
-`app/id_generators/`:
+FleCSPH contains several initial data generators and evolution drivers.
+Initial data generators are located in `app/id_generators/`:
 
-- `sodtube`: 1D/2D/3D sodtube shock test;
-- `sedov`: 2D and 3D Sedov blast wave;
-- `noh`: 2D and 3D Noh implosion test.
+- `sodtube`: 1D/2D/3D Sod shock tube;
+- `sedov`: 1D/2D/3D Sedov blast wave;
+- `noh`: 1D/2D/3D Noh implosion test;
 - etc.
 
-Evolution drivers are located in `app/drivers`:
+Evolution drivers are located in `app/drivers/`:
 
-- `hydro`: 1D/2D/3D hydro evolution without gravity;
-- `newtonian`: 3D hydro evolution with self-gravity.
+- `hydro`: 1D/2D/3D hydro evolution (optionally with an external force);
+- `newtonian`: 3D hydro evolution with self-gravity;
+- `wvt`, `tree`, `minkowski`, `fixedGR`: weighted Voronoi tessellation
+  relaxation, tree tests, special and fixed-background general relativistic
+  hydro.
 
 To run a test, you also need an input parameter file, specifying parameters of the
 problem. Parameter files are located in `data/` subdirectory. Running an
@@ -324,12 +113,15 @@ application consists of two steps:
 
 For instance, to run a `sodtube` 1D shock test, do the following (assuming
 you are in your build directory after having successfully built FleCSPH):
-```{engine=sh}
-  cp ../data/sodtube_t1_n1000.par sodtube.par
-  # edit the file sodtube.par to adjust the number of particles etc.
-  app/id_generators/sodtube_1d_generator sodtube.par
-  app/driver/hydro_1d sodtube.par
+```sh
+cp ../data/sodtube_t1_n100.par sodtube.par
+# edit the file sodtube.par to adjust the number of particles etc.
+app/id_generators/sodtube_1d_generator sodtube.par
+app/drivers/hydro_1d sodtube.par
 ```
+For parallel runs, start the executables with `mpirun -np <N>`. The output is
+written in the H5Part format (`*.h5part`); see `tools/` for scripts to slice
+and plot it (every script prints its usage when run without arguments).
 
 # Creating your own initial data or drivers
 You can add your own initial data generator or a new evolution module under
@@ -343,30 +135,29 @@ of state in the `include/` directory.
 The file `app/drivers/include/user.h` defines the dimensions of your problem, both
 for initial data generators and for the evolution drivers.
 This is done via a compile-time macro `EXT_GDIMENSION`, which allows users to have
-the same source code for different problem dimensions. Actual dimension is set at
-compile time via the `target_compile_definitions` directive of cmake, e.g.:
-```
-   target_compile_definitions(sodtube_1d_generator PUBLIC -DEXT_GDIMENSION=1)
-   target_compile_definitions(sodtube_2d_generator PUBLIC -DEXT_GDIMENSION=2)
+the same source code for different problem dimensions. The CMake functions
+`add_generator` and `add_driver` build one executable per dimension and set
+`EXT_GDIMENSION` for each, e.g. in `app/id_generators/CMakeLists.txt`:
+```cmake
+add_generator(sodtube "1;2;3")   # sodtube_1d_generator, sodtube_2d_generator, ...
 ```
 
 A new evolution driver must have a `main_driver.cc` file. It is easier to start
-by copying existing files to your folder under `app/drivers`. Include cmake
-targets with different dimensions using examples in `app/drivers/CMakeLists.txt`.
+by copying existing files to your folder under `app/drivers` and adding an
+`add_driver(...)` line to `app/drivers/CMakeLists.txt`.
 
 Make sure to document your subproject in a corresponding `README.md` file
 that describes the problem you want to run. In order to get all files easily and
 correctly, you can copy them from other subprojects such as `sodtube` or `hydro`.
 
 # For developers
-Please refer to the following page:
-[Development Guidelines](https://github.com/laristra/flecsph/blob/master/doc/development.md)
+Please refer to the [Development Guidelines](doc/development.md).
 
 # Logs
 
 In the code, you can set the level of output from trace(0) and info(1) to warn(2), error(3) and fatal(4).
 You can then control the level of output at compile time by setting the flag `LOG_STRIP_LEVEL`:
-by default it is set to 0 (trace), but for simulations it is perhaps preferrable to set it to 1 (info).
+by default it is set to 0 (trace), but for simulations it is preferable to set it to 1 (info).
 ```cpp
 log_one(trace) << "This is verbose output  (level 0)" << std::endl;
 log_one(info) << "This is essential output (level 1)" << std::endl;
@@ -374,8 +165,7 @@ log_one(warn) << "This is a warning output (level 2)" << std::endl;
 log_one(fatal) << "Farewell!" << std::endl;
 ```
 
-For further details, refer to the documentation at:
-https://github.com/laristra/cinch/blob/master/logging/README.md
+The logging facility is implemented in `include/log.h`.
 
 # Contacts
 
