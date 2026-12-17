@@ -126,7 +126,8 @@ def read_steps(fname):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Movie of density vs radius for the inflow boundary")
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("parfiles", nargs=2,
                     help="evolution and shell parameter files (any order)")
     ap.add_argument("-o", "--output",
@@ -138,7 +139,12 @@ def main():
                     help="maximal radius [cm] (default: from the data)")
     ap.add_argument("--ymin", type=float, help="minimal density [g/cm^3]")
     ap.add_argument("--ymax", type=float, help="maximal density [g/cm^3]")
-    ap.add_argument("--dpi", type=int, default=100)
+    ap.add_argument("--dpi", type=int, default=100, help="resolution of the frames")
+    if len(sys.argv) == 1:
+        print(__doc__.strip().split("\n\n")[0] + "\n")
+        ap.print_usage()
+        print("Run with -h for the full description.")
+        sys.exit(0)
     args = ap.parse_args()
 
     evolve, evolve_path, shell_par = classify(args.parfiles)

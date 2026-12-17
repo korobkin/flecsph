@@ -14,7 +14,8 @@ sphere_radius is the OUTER radius of the shell, not the extraction radius.
 
 Parameters used:
   input_flux_files    name of the output file (*.h5), required
-  density_profile     must be "shell", required
+  density_profile     "shell", "parker_shell" or "from_file" (see below)
+  input_density_file  1D table (*.dat), required for "from_file"
   sphere_radius       outer radius R of the shell [cm], required
   rho_initial         density normalization [g/cm^3], required
   flow_velocity       radial velocity of the flux [c], required
@@ -24,6 +25,28 @@ Parameters used:
                       geometry of the shell; same defaults as in params.h
   poly_gamma, pressure_initial, initial_abar
                       equation of state; same defaults as in params.h
+  parker_extent_over_sonic, gravitational_constant, extforce_central_mass
+                      Parker segment of "parker_shell"; defaults as in params.h
+
+density_profile = "parker_shell" is the "shell" profile with the inner rim
+replaced by an inverted isothermal Parker-wind segment and a parabolic buffer
+(see rho_parker_shell_density in density_profiles.h): the extraction radius is
+R_b = (h + q1) R, the wind segment extends to R_p = parker_extent_over_sonic
+r_c, with r_c = G M/(2 v_c^2), G = gravitational_constant,
+M = extforce_central_mass and v_c^2 = pressure_initial/rho_initial. Below R_b,
+the radial velocity is the Parker velocity at the inverted radius R_b^2/r.
+
+Alternatively, density_profile = "from_file" with input_density_file = a 1D
+table (*.dat) as read by FleCSPH (density_profiles.h): columns
+  1:x = r/R  2:rho  3:m  4:drho/dx  [5:v_r/c]
+normalized to unit mass. The physical density is rho_initial*rho/max(rho),
+i.e. rho_initial is the maximal density (as in FleCSPH for a 1D table). The
+optional 5th column gives the radial velocity [c]; without it, v_r is
+flow_velocity everywhere. The radial grid of the flux file is the grid of
+the table, so a node at the extraction radius has to be in the table. This
+is used for the relaxation profile with an inverted Parker-wind segment
+(notebooks/density_inversion_parker_wind.ipynb), where v_r below the
+extraction radius is the Parker velocity at the inverted radius.
 
 Thermodynamics follow the polytropic EoS of FleCSPH (eos.h):
   K = pressure_initial / rho_initial^poly_gamma,   P = K rho^poly_gamma,
@@ -68,6 +91,9 @@ DEFAULTS = {
     "poly_gamma": 1.4,
     "pressure_initial": 1.0,
     "initial_abar": 12.0,
+    "parker_extent_over_sonic": 2.0,
+    "gravitational_constant": 1.0,
+    "extforce_central_mass": 2e33,
 }
 
 
@@ -124,9 +150,108 @@ class Shell:
         return np.clip(rho, 0.0, None)
 
 
+def parker_wind_u(s):
+    """Transonic isothermal Parker wind: u = v/v_c at s = r/r_c, solving
+    u^2 - ln u^2 = 4 ln s + 4/s - 3 (u < 1 for s < 1, u > 1 for s > 1)"""
+    s = np.atleast_1d(np.asarray(s, dtype=float))
+    C = 4 * np.log(s) + 4 / s - 3
+    u = np.ones_like(s)
+    sub, sup = s < 1 - 1e-6, s > 1 + 1e-6
+    # subsonic: y = ln u in [-C/2, 0]; supersonic: u in [1, sqrt(C) + 2]
+    lo = np.where(sub, -0.5 * C, 1.0)
+    hi = np.where(sub, 0.0, np.sqrt(C) + 2)
+    for _ in range(200):  # bisection: monotone g on the bracket
+        mid = 0.5 * (lo + hi)
+        g_sub = np.exp(2 * mid) - 2 * mid - C            # decreasing in y
+        g_sup = mid**2 - 2 * np.log(np.maximum(mid, 1e-300)) - C  # increasing
+        go_up = np.where(sub, g_sub > 0, g_sup < 0)
+        lo, hi = np.where(go_up, mid, lo), np.where(go_up, hi, mid)
+    mid = 0.5 * (lo + hi)
+    u[sub] = np.exp(mid[sub])
+    u[sup] = mid[sup]
+    return u
+
+
+class ParkerShell:
+    """Dimensionless "parker_shell" profile, as in density_profiles.h:
+    0 | parabola | inverted Parker wind | x^alpha | parabola | 0"""
+
+    def __init__(self, h, q1, q2, alpha, R, r_c, k):
+        self.h, self.q2, self.alpha = h, q2, alpha
+        self.xb = h + q1                       # R_b/R
+        self.b = 1.0 - q2
+        self.sb = self.xb * R / r_c            # R_b/r_c
+        self.ub = parker_wind_u(self.sb)[0]
+        self.xp = self.xb * self.sb / k        # x_b R_b/R_p
+        if not (0 <= h < self.xp < self.xb <= self.b + 1e-12):
+            sys.exit(f"ERROR: invalid parker_shell geometry: h = {h}, "
+                     f"x_p = {self.xp}, x_b = {self.xb}, 1 - q2 = {self.b} "
+                     "(need 0 <= h < x_p < x_b <= 1 - q2)")
+        w1 = self.xp - h
+        f, df = self.parker(np.array([self.xp]))
+        self.am = (w1 * df[0] - f[0]) / w1**2
+        self.bm = (2 * f[0] - w1 * df[0]) / w1
+        self.ap = self.bp = 0.0
+        if q2 > 0:
+            fb, dfb = self.b**alpha, alpha * self.b**(alpha - 1)
+            self.ap = -(fb + q2 * dfb) / q2**2
+            self.bp = -(2 * fb + q2 * dfb) / q2
+        self.edges = [h, self.xp, self.xb, self.b, 1.0]
+
+    def parker(self, x):
+        """inverted Parker segment and its derivative"""
+        s = self.sb * self.xb / x
+        u = parker_wind_u(s)
+        f = self.xb**self.alpha * (self.xb / x)**4 * self.ub / u
+        D = np.where(np.abs(s - 1) < 1e-6, 1.0,
+                     2 * (1 - 1 / s) / np.where(np.abs(u**2 - 1) > 0, u**2 - 1, 1))
+        return f, f * (D - 4) / x
+
+    def __call__(self, x):
+        x = np.asarray(x, dtype=float)
+        rho = np.zeros_like(x)
+        a = (x >= self.h) & (x < self.xp)
+        p = (x >= self.xp) & (x < self.xb)
+        body = (x >= self.xb) & (x <= self.b)
+        outer = (x > self.b) & (x < 1.0)
+        s = x[a] - self.h
+        rho[a] = self.am * s**2 + self.bm * s
+        rho[p] = self.parker(x[p])[0]
+        rho[body] = x[body]**self.alpha
+        t = x[outer] - 1.0
+        rho[outer] = self.ap * t**2 + self.bp * t
+        return np.clip(rho, 0.0, None)
+
+    def u(self, x):
+        """v/v_c of the wind at the inverted radius, for x < x_b"""
+        return parker_wind_u(self.sb * self.xb / np.asarray(x, dtype=float))
+
+
+class Table:
+    """Tabulated 1D profile (density_profile = "from_file"), see above"""
+
+    def __init__(self, fname):
+        try:
+            data = np.loadtxt(fname, comments="#", ndmin=2)
+        except OSError as e:
+            sys.exit(f"ERROR: cannot read {fname}: {e}")
+        if data.shape[1] < 4:
+            sys.exit(f"ERROR: {fname}: need at least 4 columns (x, rho, m, drho/dx)")
+        self.x, self.rho = data[:, 0], np.clip(data[:, 1], 0.0, None)
+        self.vr = data[:, 4] if data.shape[1] > 4 else None
+        if np.any(np.diff(self.x) <= 0):
+            sys.exit(f"ERROR: {fname}: x must be strictly increasing")
+        if self.x[-1] > 1.0 + 1e-12:
+            sys.exit(f"ERROR: {fname}: x must not exceed 1 (x = r/sphere_radius)")
+        if not self.rho.max() > 0:
+            sys.exit(f"ERROR: {fname}: the density is zero everywhere")
+        self.scale = self.rho.max()  # density scale, as in FleCSPH
+
+
 def radial_grid(R, shell):
     """Piecewise-uniform grid with nodes exactly at the edges and joints"""
-    edges = [shell.h, shell.a, shell.b, 1.0]
+    edges = (shell.edges if hasattr(shell, "edges")
+             else [shell.h, shell.a, shell.b, 1.0])
     pieces = [np.array([shell.h * R])]
     for x0, x1 in zip(edges[:-1], edges[1:]):
         if x1 - x0 > 1e-12:
@@ -146,10 +271,16 @@ def shell_mass(R, rho0, shell, x0, x1, n=20000):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Create an HDF5 flux file from a FleCSPH parameter file")
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("parfile", help="FleCSPH parameter file (*.par)")
     ap.add_argument("-f", "--force", action="store_true",
                     help="overwrite the output file if it exists")
+    if len(sys.argv) == 1:
+        print(__doc__.strip().split("\n\n")[0] + "\n")
+        ap.print_usage()
+        print("Run with -h for the full description.")
+        sys.exit(0)
     args = ap.parse_args()
 
     par = read_parameter_file(args.parfile)
@@ -158,8 +289,12 @@ def main():
     missing = [k for k in required if k not in par]
     if missing:
         sys.exit(f"ERROR: missing in {args.parfile}: {', '.join(missing)}")
-    if par["density_profile"].lower() != "shell":
-        sys.exit('ERROR: only density_profile = "shell" is supported')
+    profile = par["density_profile"].lower().replace(" ", "_").replace("-", "_")
+    if profile not in ("shell", "parker_shell", "from_file"):
+        sys.exit('ERROR: only density_profile = "shell", "parker_shell" or '
+                 '"from_file" is supported')
+    if profile == "from_file" and "input_density_file" not in par:
+        sys.exit(f"ERROR: missing in {args.parfile}: input_density_file")
     if par["eos_type"].lower() != "polytropic":
         sys.exit('ERROR: only eos_type = "polytropic" is supported')
 
@@ -176,25 +311,52 @@ def main():
     if R <= 0 or rho0 <= 0 or v <= 0:
         sys.exit("ERROR: sphere_radius, rho_initial and flow_velocity "
                  "must be positive")
-    q = num("shell_rim_width")
-    q1, q2 = num("shell_inner_rim_width"), num("shell_outer_rim_width")
     gamma, P0 = num("poly_gamma"), num("pressure_initial")
     if gamma <= 1.0 or P0 <= 0:
         sys.exit("ERROR: need poly_gamma > 1 and pressure_initial > 0")
     K = P0 / rho0**gamma  # polytropic constant, as in FleCSPH
-    shell = Shell(num("shell_inner_radius"),
-                  q if q1 < 0 else q1,
-                  q if q2 < 0 else q2,
-                  num("shell_alpha"))
 
-    r = radial_grid(R, shell)
+    if profile == "shell":
+        q = num("shell_rim_width")
+        q1, q2 = num("shell_inner_rim_width"), num("shell_outer_rim_width")
+        shell = Shell(num("shell_inner_radius"),
+                      q if q1 < 0 else q1,
+                      q if q2 < 0 else q2,
+                      num("shell_alpha"))
+        r = radial_grid(R, shell)
+        x = r / R
+        x[0], x[-1] = shell.h, 1.0  # guard against round-off at the edges
+        rho = rho0 * shell(x)
+        vr = np.full(r.size, v)
+    elif profile == "parker_shell":
+        q = num("shell_rim_width")
+        q1, q2 = num("shell_inner_rim_width"), num("shell_outer_rim_width")
+        v_c = np.sqrt(P0 / rho0)  # isothermal sound speed, P = rho v_c^2
+        r_c = num("gravitational_constant") * num("extforce_central_mass") \
+            / (2 * v_c**2)
+        shell = ParkerShell(num("shell_inner_radius"),
+                            q if q1 < 0 else q1,
+                            q if q2 < 0 else q2,
+                            num("shell_alpha"), R, r_c,
+                            num("parker_extent_over_sonic"))
+        r = radial_grid(R, shell)
+        x = r / R
+        x[0], x[-1] = shell.h, 1.0
+        rho = rho0 * shell(x)
+        # below R_b: Parker velocity at the inverted radius; above: the flux
+        below = x < shell.xb
+        vr = np.full(r.size, v)
+        vr[below] = v_c * shell.u(x[below]) / C_LIGHT
+    else:
+        table = Table(par["input_density_file"])
+        r = table.x * R
+        rho = rho0 * table.rho / table.scale
+        vr = np.full(r.size, v) if table.vr is None else table.vr.copy()
+
     theta = (np.arange(NTHETA) + 0.5) * np.pi / NTHETA
     phi = (np.arange(NPHI) + 0.5) * 2 * np.pi / NPHI
     shape = (NTHETA, NPHI, r.size)
 
-    x = r / R
-    x[0], x[-1] = shell.h, 1.0  # guard against round-off at the edges
-    rho = rho0 * shell(x)
     pressure = K * rho**gamma
     eps = K * rho**(gamma - 1) / (gamma - 1)
     fields = {
@@ -203,7 +365,7 @@ def main():
         "int_energy": eps,
         "eps": eps,
         "temperature": AMU * num("initial_abar") * (gamma - 1) * eps / K_B,
-        "radial_vel": np.full(r.size, v),
+        "radial_vel": vr,
         "theta_vel": np.zeros(r.size),
         "phi_vel": np.zeros(r.size),
     }
@@ -213,28 +375,65 @@ def main():
         f.create_dataset("r", data=r)
         f.create_dataset("theta", data=theta)
         f.create_dataset("phi", data=phi)
-        for name, profile in fields.items():
-            f.create_dataset(name, data=np.broadcast_to(profile, shape))
+        for name, prof in fields.items():
+            f.create_dataset(name, data=np.broadcast_to(prof, shape))
 
-    masses = [shell_mass(R, rho0, shell, x0, x1) / M_SUN for x0, x1 in
-              [(shell.h, shell.a), (shell.a, shell.b), (shell.b, 1.0)]]
-    R_b, R_max = shell.a * R, shell.b * R
     print(f"written: {output}  (Ntheta, Nphi, Nr) = {shape}")
-    print(f"  hole radius           : {shell.h * R:.7e} cm")
-    print(f"  body (r^alpha)        : {R_b:.7e} .. {R_max:.7e} cm")
-    print(f"  outer radius          : {R:.7e} cm")
-    if shell.a > 0:
-        print(f"  density at inner joint: {rho0 * shell.a**shell.alpha:.6g}"
-              " g/cm^3")
-        print(f"  pressure at inner joint: {K * (rho0 * shell.a**shell.alpha)**gamma:.6g}"
-              " erg/cm^3")
     print(f"  EoS: polytropic, gamma = {gamma:g}, K = {K:.6g} (cgs), "
           f"P/rho = {P0 / rho0:.6g} cm^2/s^2 at rho_initial")
-    print(f"  flux duration of body : {(R_max - R_b) / (v * C_LIGHT):.6g} s")
-    print("  mass [Msun]           : inner rim {:.6g}, body {:.6g}, "
-          "outer rim {:.6g}, total {:.6g}".format(*masses, sum(masses)))
-    print("For inversion/evolution, sphere_radius there should be the "
-          f"extraction radius, {R_b:.7e} cm")
+    if profile == "shell":
+        masses = [shell_mass(R, rho0, shell, x0, x1) / M_SUN for x0, x1 in
+                  [(shell.h, shell.a), (shell.a, shell.b), (shell.b, 1.0)]]
+        R_b, R_max = shell.a * R, shell.b * R
+        print(f"  hole radius           : {shell.h * R:.7e} cm")
+        print(f"  body (r^alpha)        : {R_b:.7e} .. {R_max:.7e} cm")
+        print(f"  outer radius          : {R:.7e} cm")
+        if shell.a > 0:
+            print(f"  density at inner joint: {rho0 * shell.a**shell.alpha:.6g}"
+                  " g/cm^3")
+            print(f"  pressure at inner joint: "
+                  f"{K * (rho0 * shell.a**shell.alpha)**gamma:.6g} erg/cm^3")
+        print(f"  flux duration of body : {(R_max - R_b) / (v * C_LIGHT):.6g} s")
+        print("  mass [Msun]           : inner rim {:.6g}, body {:.6g}, "
+              "outer rim {:.6g}, total {:.6g}".format(*masses, sum(masses)))
+        print("For inversion/evolution, sphere_radius there should be the "
+              f"extraction radius, {R_b:.7e} cm")
+    elif profile == "parker_shell":
+        sh = shell
+        names = ["inner buffer", "Parker segment", "body", "outer rim"]
+        masses = [shell_mass(R, rho0, sh, x0, x1) / M_SUN
+                  for x0, x1 in zip(sh.edges[:-1], sh.edges[1:])]
+        R_b, R_p = sh.xb * R, R * sh.xb / sh.xp * sh.xb
+        v_b = v_c * sh.ub
+        print(f"  sonic radius r_c      : {r_c:.7e} cm, v_c = {v_c:.6e} cm/s")
+        print(f"  extraction radius R_b : {R_b:.7e} cm (R_b/r_c = {sh.sb:.6g}), "
+              f"Mach {sh.ub:.6g}")
+        print(f"  Parker segment        : R_b .. R_p = {R_p:.7e} cm "
+              f"(unfolded {sh.xp * R:.7e} .. {R_b:.7e} cm)")
+        print(f"  hole radius           : {sh.h * R:.7e} cm; buffer after the "
+              f"inversion: {R_p:.7e} .. {R_b**2 / (sh.h * R):.7e} cm")
+        print(f"  body (r^alpha)        : {R_b:.7e} .. {sh.b * R:.7e} cm, "
+              f"flux duration {(sh.b - sh.xb) * R / (v * C_LIGHT):.6g} s")
+        print(f"  at R_b                : rho = {rho0 * sh.xb**sh.alpha:.6g} g/cm^3, "
+              f"v_P = {v_b / C_LIGHT:.8f} c (flow_velocity = {v:.8f} c)")
+        if abs(v_b / (v * C_LIGHT) - 1) > 1e-2:
+            print("WARNING: the Parker velocity at R_b differs from "
+                  "flow_velocity by more than 1%")
+        print("  mass [Msun]           : " + ", ".join(
+            f"{n} {m:.6g}" for n, m in zip(names, masses))
+            + f", total {sum(masses):.6g}")
+        print("For inversion/evolution, sphere_radius there should be the "
+              f"extraction radius, {R_b:.7e} cm")
+    else:
+        dm = 4 * np.pi * 0.5 * (r[1:]**2 * rho[1:] + r[:-1]**2 * rho[:-1]) * np.diff(r)
+        nz = np.nonzero(rho > 0)[0]
+        print(f"  table                 : {par['input_density_file']}, "
+              f"{r.size} nodes, v_r from "
+              f"{'column 5' if table.vr is not None else 'flow_velocity'}")
+        print(f"  support               : {r[max(nz[0] - 1, 0)]:.7e} .. "
+              f"{r[min(nz[-1] + 1, r.size - 1)]:.7e} cm, "
+              f"max density {rho.max():.6g} g/cm^3")
+        print(f"  total mass            : {dm.sum() / M_SUN:.6g} Msun")
 
 
 if __name__ == "__main__":
