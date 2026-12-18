@@ -33,7 +33,7 @@
 #include "params.h"
 #include "tree.h"
 #include "user.h"
-#include "math.h"
+#include "math_utils.h"
 #include <boost/algorithm/string.hpp>
 #include <algorithm>
 #include <math.h>

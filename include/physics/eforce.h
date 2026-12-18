@@ -31,7 +31,7 @@
 #include "params.h"
 #include "tree.h"
 #include "kernels.h"
-#include "math.h"
+#include "math_utils.h"
 
 #define SQ(x) ((x) * (x))
 #define CU(x) ((x) * (x) * (x))

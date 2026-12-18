@@ -27,7 +27,7 @@
 
 #include <vector>
 #include <boost/algorithm/string.hpp>
-#include "math.h"
+#include "math_utils.h"
 
 namespace viscosity {
 using namespace param;
