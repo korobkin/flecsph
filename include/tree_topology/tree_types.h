@@ -319,7 +319,7 @@ public:
     : coordinates_(coordinates), mass_(mass), id_(id), radius_(radius),
       key_(key){};
 
-  inline bool operator==(const entity & a) {
+  inline bool operator==(const entity & a) const {
     return a.id_ == this->id_;
   }
 
