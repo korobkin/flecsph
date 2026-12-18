@@ -16,6 +16,7 @@
 
 #include "params.h"
 #include "units.h"
+#include <cmath>
 #include <fstream>
 #include "interp.h"
 #define SQ(x) ((x) * (x))
@@ -63,6 +64,28 @@ exp10_constexpr(double x) {
            * Detail::exp10_int((long)(x))
         : 1./Detail::expTaylor(((long)x - x)*ln10, 1)
             /Detail::exp10_int((long)(-x));
+}
+
+/*
+ * Exponent-10. exp10() is a GNU extension of the C math library: macOS has
+ * it as __exp10(). Elsewhere, exp(x ln10) with the rounding error of x*ln10
+ * restored to first order (<= 3 ulp, also with -Ofast; plain exp(x*ln10)
+ * and pow(10,x) under -Ofast are off by up to ~120 ulp).
+ * Inside namespace eos this version is found before the global one.
+ */
+inline double
+exp10(double x) {
+#if defined(__GLIBC__)
+    return ::exp10(x);
+#elif defined(__APPLE__)
+    return __exp10(x);
+#else
+    constexpr double ln10_hi = 2.302585092994045684;     // double(ln 10)
+    constexpr double ln10_lo = -2.1707562233822494e-16;  // ln 10 - ln10_hi
+    const double y = x*ln10_hi;
+    const double err = std::fma(x, ln10_hi, -y) + x*ln10_lo; // x ln10 - y
+    return std::exp(y)*(1. + err);
+#endif
 }
 
 

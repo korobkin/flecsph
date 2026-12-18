@@ -29,6 +29,7 @@
 #include "params.h"
 #include "tree.h"
 #include "utils.h"
+#include "eos_helm.h"   // eos::exp10
 #include <boost/algorithm/string.hpp>
 
 #ifdef ENABLE_DEBUG_EOS
