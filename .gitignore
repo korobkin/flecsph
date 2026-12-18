@@ -13,3 +13,7 @@ bld
 __pycache__
 .vscode*
 *.png
+
+# simulations run by the notebooks (directory or symlink to another partition)
+/simulations
+.ipynb_checkpoints
