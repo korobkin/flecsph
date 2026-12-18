@@ -42,7 +42,7 @@ bool wvt_converged = false;
 
 #include "eos.h"
 #include "integration.h"
-#include "math.h"
+#include "math_utils.h"
 
 namespace wvt {
 using namespace param;
