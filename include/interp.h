@@ -25,6 +25,12 @@
 
 #pragma once
 
+#include <cassert>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
 namespace interp {
 
 typedef enum interp_grid_type_enum {
@@ -147,9 +153,12 @@ get_index(const T & x, const T * v, size_t v_size) {
   i1 = 0;
   i2 = (v_size > 1) ? (v_size - 1) : 0;
 
-  if (x*(1 + 1e-15) < v[0])
+  // relative tolerance on |x|: multiplying x itself by (1 -+ eps) moves
+  // negative x the wrong way (e.g. x = v[0] < 0 counted as below the grid)
+  const T tol = 1e-15*std::abs(x);
+  if (x + tol < v[0])
     i1 = -1;
-  else if (x*(1 - 1e-15) > v[i2])
+  else if (x - tol > v[i2])
     i1 = i2;
   else {
     do{
