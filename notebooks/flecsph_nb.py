@@ -12,6 +12,9 @@ then visualize them. This module provides:
                         (or always with regenerate_all), with the
                         environment of env_setup.sh sourced
   read_h5part           reads the snapshots of an H5Part file
+  read_scalars          reads scalar_reductions.dat (energies, momenta, ...)
+  read_profile          reads a radial profile written by FleCSPH (e.g. the
+                        Lane-Emden solution, lane_emden_output_profile)
   riemann_exact         exact solution of the Riemann problem for an ideal
                         gas (Toro, "Riemann Solvers and Numerical Methods
                         for Fluid Dynamics", ch. 4)
@@ -34,6 +37,7 @@ regenerate_all reruns everything.
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -210,7 +214,7 @@ class Setup:
         if not m.exists():
             return "missing", "never run"
         info = json.loads(m.read_text())
-        if info.get("par_sha") != _sha(par_text):
+        if info.get("par_sha") != _par_sha(par_text):
             return "stale", "parameter file changed"
         if info.get("commands") != list(commands):
             return "stale", "commands changed"
@@ -225,7 +229,8 @@ class Setup:
                        par_name="run.par", timeout=None):
         """make sure simulation <name> exists and is up to date
 
-        par_text   content of the parameter file (written to <dir>/par_name)
+        par_text   content of the parameter file (written to <dir>/par_name),
+                   or a dict {file name: content} for several parameter files
         commands   shell commands run in order in <dir>, with env_setup.sh
                    sourced (e.g. generator and driver command lines)
         outputs    files the run must produce (relative to <dir>)
@@ -242,8 +247,10 @@ class Setup:
         d.mkdir(parents=True, exist_ok=True)
         for o in outputs:  # no leftovers from earlier runs
             (d / o).unlink(missing_ok=True)
-        (d / par_name).write_text(par_text)
-        info = {"par_sha": _sha(par_text), "commands": list(commands),
+        files = par_text if isinstance(par_text, dict) else {par_name: par_text}
+        for fname, text in files.items():
+            (d / fname).write_text(text)
+        info = {"par_sha": _par_sha(par_text), "commands": list(commands),
                 "started": _now(), "completed": False}
         (d / MARKER).write_text(json.dumps(info, indent=1))
         log = d / "run.log"
@@ -260,6 +267,13 @@ class Setup:
 
 def _sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _par_sha(par_text):
+    """hash of one parameter file (str) or several ({name: content})"""
+    if isinstance(par_text, dict):
+        return _sha(json.dumps(sorted(par_text.items())))
+    return _sha(par_text)
 
 
 def _now():
@@ -293,6 +307,44 @@ def read_h5part(fname, fields=("x", "vx", "rho", "P", "u", "h", "m", "id", "rank
                         s[name] = s[name][o]
             out.append(s)
     return out
+
+
+def read_scalars(fname):
+    """scalar_reductions.dat as a dict of arrays: 'iteration', 'time', 'dt',
+    'mass', 'etot' (total energy), 'ekin', 'eint', and, for drivers with
+    self-gravity, 'epot' = etot - ekin - eint; columns are named from the
+    file header"""
+    names = {"iteration": "iteration", "time": "time", "timestep": "dt",
+             "total_mass": "mass", "total_energy": "etot",
+             "kinetic_energy": "ekin", "internal_energy": "eint"}
+    cols = {}
+    with open(fname) as f:
+        for line in f:
+            if not line.startswith("#"):
+                break
+            for k, v in re.findall(r"(\d+):\s*(\w+)", line):
+                cols[v] = int(k) - 1
+    data = np.loadtxt(fname, ndmin=2)
+    out = {names.get(v, v): data[:, i] for v, i in cols.items() if i < data.shape[1]}
+    if {"etot", "ekin", "eint"} <= out.keys():
+        out["epot"] = out["etot"] - out["ekin"] - out["eint"]
+    return out
+
+
+def read_profile(fname):
+    """radial profile written by FleCSPH (lane_emden_output_profile or
+    output_density_profile): dict with 'r', 'rho', 'mass', 'drhodr' (in
+    units of the stellar radius and mass, as written) and 'header', the
+    comment lines"""
+    header = []
+    with open(fname) as f:
+        for line in f:
+            if not line.startswith("#"):
+                break
+            header.append(line[1:].rstrip())
+    d = np.loadtxt(fname, ndmin=2)
+    return {"r": d[:, 0], "rho": d[:, 1], "mass": d[:, 2], "drhodr": d[:, 3],
+            "header": header}
 
 
 # -- exact Riemann solver (ideal gas) --------------------------------------
