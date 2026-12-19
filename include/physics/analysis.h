@@ -237,19 +237,14 @@ compute_cumulative_density_diff(std::vector<body> & bodies) {
 
 
 /**
- * @brief Initialize output times
+ * @brief Set the next output times (for out_*_dt > 0) from the current time.
+ *        Call again after reading initial data whose time is not zero:
+ *        read_bodies() sets physics::totaltime from the input file.
  */
 void
-set_initial_time_iteration() {
+set_output_times() {
   using namespace param;
   using namespace physics;
-
-  // iteration and time
-  iteration = initial_iteration;
-  totaltime = initial_time;
-  totaltime_prev = initial_time;
-  dt = initial_dt;
-  dt_saved = 0.0;
 
   if (out_screen_dt > 0.0) { // set next screen output time
     t_screen_output = out_screen_dt*((int64_t)(totaltime/out_screen_dt));
@@ -271,6 +266,24 @@ set_initial_time_iteration() {
 
 }
 
+
+/**
+ * @brief Initialize time, iteration and output times
+ */
+void
+set_initial_time_iteration() {
+  using namespace param;
+  using namespace physics;
+
+  // iteration and time
+  iteration = initial_iteration;
+  totaltime = initial_time;
+  totaltime_prev = initial_time;
+  dt = initial_dt;
+  dt_saved = 0.0;
+
+  set_output_times();
+}
 
 /**
  * @brief Rolling screen output

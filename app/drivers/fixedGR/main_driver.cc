@@ -92,6 +92,7 @@ advance(const std::string& parameter_file) {
   // read input file and initialize equation of state
   body_system<double, gdimension> bs;
   bs.read_bodies(initial_data_prefix, output_h5data_prefix, initial_iteration);
+  analysis::set_output_times(); // the input file may start at t != 0
 
   MPI_Barrier(MPI_COMM_WORLD);
 
