@@ -400,6 +400,12 @@ generator_icosahedral_lattice(const int lattice_type,
     }
     x_hole = xa;
   }
+  // A tabulated mass profile (e.g. "lane_emden", "from_file") is
+  // interpolated, and near r = 0 the interpolant can dip slightly below zero,
+  // which the bisection above reports as a tiny hole. A hole smaller than
+  // half the particle separation is not a hole.
+  if(x_hole * R_shells < 0.5 * dr)
+    x_hole = 0.0;
 
   // Range of the shell indices K_0..K_rad. The shells are indexed such that
   // the k-th one sits at r ~ k*dr_shells: this keeps the angular separation
