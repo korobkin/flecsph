@@ -95,10 +95,14 @@ H5P_closeFile(hid_t & file_id) {
 
 // Callback function for H5Literate
 herr_t list_datasets(hid_t group_id, const char *name, const H5L_info_t *info, void *op_data) {
-    H5O_info_t object_info;
-    H5Oget_info_by_name(group_id, name, &object_info, H5O_INFO_BASIC, H5P_DEFAULT);
+    // H5Oopen + H5Iget_type instead of H5Oget_info_by_name, whose signature
+    // differs between HDF5 1.10 and 1.12+
+    hid_t obj_id = H5Oopen(group_id, name, H5P_DEFAULT);
+    if (obj_id < 0) return 0;
+    const bool is_dataset = (H5Iget_type(obj_id) == H5I_DATASET);
+    H5Oclose(obj_id);
 
-    if (object_info.type == H5O_TYPE_DATASET) {
+    if (is_dataset) {
         // Cast op_data to a vector of strings and add the dataset name
         std::vector<std::string>* datasets = static_cast<std::vector<std::string>*>(op_data);
         datasets->emplace_back(name);
