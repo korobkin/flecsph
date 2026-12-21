@@ -813,6 +813,25 @@ DECLARE_PARAM(double, relaxation_repulsion_radius, 0.25)
 DECLARE_PARAM(double, relaxation_repulsion_gamma, 0.0)
 #endif
 
+//- halted-pendulum relaxation (arXiv:2211.10746): during the relaxation,
+//  the global kinetic energy is tracked, and at each of its maxima (where
+//  the potential energy of the global breathing mode is at its minimum),
+//  the velocities of all particles are set to zero
+#ifndef halted_pendulum_relaxation
+DECLARE_PARAM(bool, halted_pendulum_relaxation, false)
+#endif
+
+//- number of preceding kinetic energy values to which a parabola is
+//  fitted in order to detect a maximum
+#ifndef hpr_max_kinetic_energy_values
+DECLARE_PARAM(int, hpr_max_kinetic_energy_values, 20)
+#endif
+
+//- number of initial maxima of the kinetic energy which are not halted
+#ifndef hpr_skip_maxima
+DECLARE_PARAM(int, hpr_skip_maxima, 3)
+#endif
+
 #ifndef evolve_internal_energy
 DECLARE_PARAM(bool, evolve_internal_energy, true)
 #endif
@@ -1764,6 +1783,18 @@ set_param(const std::string & param_name, const std::string & param_value) {
 
 #ifndef relaxation_repulsion_gamma
   READ_NUMERIC_PARAM(relaxation_repulsion_gamma)
+#endif
+
+#ifndef halted_pendulum_relaxation
+  READ_BOOLEAN_PARAM(halted_pendulum_relaxation)
+#endif
+
+#ifndef hpr_max_kinetic_energy_values
+  READ_NUMERIC_PARAM(hpr_max_kinetic_energy_values)
+#endif
+
+#ifndef hpr_skip_maxima
+  READ_NUMERIC_PARAM(hpr_skip_maxima)
 #endif
 
 #ifndef evolve_internal_energy

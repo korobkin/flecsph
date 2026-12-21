@@ -28,6 +28,9 @@
 #include "bodies_system.h"
 #include "params.h"
 #include "wvt.h"
+#include <deque>
+#include <iomanip>
+#include <sstream>
 #include <vector>
 
 namespace analysis {
@@ -48,6 +51,12 @@ double total_internal_energy;
 double total_gravitational_energy;
 double velocity_part;
 double density_rmse;
+
+// halted-pendulum relaxation: the last hpr_max_kinetic_energy_values values
+// of the total kinetic energy and the times when they were computed
+std::deque<double> hpr_kinetic_energy_values;
+std::deque<double> hpr_kinetic_energy_times;
+int hpr_maxima_count = 0; // maxima of the kinetic energy detected so far
 
 /**
  * @brief      Compute the linear momentum
@@ -142,6 +151,85 @@ compute_total_kinetic_energy(std::vector<body>& bodies) {
     total_kinetic_energy += .5*m*flecsph::dot(vel,vel);
   }
   mpi_utils::reduce_sum(total_kinetic_energy);
+
+  // halted-pendulum relaxation: store the value, once per time
+  if (halted_pendulum_relaxation and physics::iteration < relaxation_steps
+      and (hpr_kinetic_energy_times.empty()
+           or physics::totaltime > hpr_kinetic_energy_times.back())) {
+    hpr_kinetic_energy_values.push_back(total_kinetic_energy);
+    hpr_kinetic_energy_times.push_back(physics::totaltime);
+    if ((int)hpr_kinetic_energy_values.size() > hpr_max_kinetic_energy_values) {
+      hpr_kinetic_energy_values.pop_front();
+      hpr_kinetic_energy_times.pop_front();
+    }
+  }
+}
+
+/**
+ * @brief      Halted-pendulum relaxation: detects a maximum of the kinetic
+ *             energy by fitting a parabola E(t) = a t^2 + b t + c to the
+ *             stored values (once the queue is full). A maximum is detected
+ *             if a < 0 and the vertex lies inside the fitted interval, but
+ *             not further ahead than one more timestep (i.e. the maximum has
+ *             been reached or will be passed in the next step). The queue
+ *             is then cleared, so that each maximum is detected only once.
+ *
+ * @return     true if the velocities have to be zeroed now, i.e. at every
+ *             maximum after the first hpr_skip_maxima ones
+ */
+bool
+hpr_halt_now() {
+  using namespace param;
+  const auto & E = hpr_kinetic_energy_values;
+  const auto & T = hpr_kinetic_energy_times;
+  const int n = E.size();
+  if (n < std::max(hpr_max_kinetic_energy_values, 3))
+    return false;
+
+  // least squares in the scaled time s = (t - t_last)/(t_last - t_first),
+  // s in [-1, 0]: normal equations for (a, b, c)
+  const double t_last = T.back(), span = T.back() - T.front();
+  if (span <= 0.0) return false;
+  double S[5] = {0., 0., 0., 0., 0.}, Y[3] = {0., 0., 0.};
+  for (int i = 0; i < n; ++i) {
+    const double s = (T[i] - t_last) / span;
+    double sk = 1.0;
+    for (int k = 0; k < 5; ++k) {
+      if (k < 3) Y[k] += sk * E[i];
+      S[k] += sk;
+      sk *= s;
+    }
+  }
+  // | S4 S3 S2 | |a|   |Y2|
+  // | S3 S2 S1 | |b| = |Y1|
+  // | S2 S1 S0 | |c|   |Y0|
+  auto det3 = [](double a11, double a12, double a13, double a21, double a22,
+                 double a23, double a31, double a32, double a33) {
+    return a11 * (a22 * a33 - a23 * a32) - a12 * (a21 * a33 - a23 * a31) +
+           a13 * (a21 * a32 - a22 * a31);
+  };
+  const double D = det3(S[4], S[3], S[2], S[3], S[2], S[1], S[2], S[1], S[0]);
+  if (D == 0.0) return false;
+  const double a = det3(Y[2], S[3], S[2], Y[1], S[2], S[1], Y[0], S[1], S[0]) / D;
+  const double b = det3(S[4], Y[2], S[2], S[3], Y[1], S[1], S[2], Y[0], S[0]) / D;
+  if (a >= 0.0) return false;
+
+  const double s_vertex = -b / (2.0 * a);
+  const double s_next = (T[n - 1] - T[n - 2]) / span; // one step ahead
+  if (s_vertex < -1.0 or s_vertex > s_next) return false;
+
+  ++hpr_maxima_count;
+  const bool halt = (hpr_maxima_count > hpr_skip_maxima);
+  std::ostringstream msg;
+  msg << std::scientific << std::setprecision(6)
+      << "Halted-pendulum relaxation: maximum #" << hpr_maxima_count
+      << " of the kinetic energy at t = " << t_last + s_vertex * span
+      << " (iteration " << physics::iteration << ", E_kin = " << E.back()
+      << ")" << (halt ? ": halting" : ": skipped");
+  log_one(info) << msg.str() << std::endl;
+  hpr_kinetic_energy_values.clear();
+  hpr_kinetic_energy_times.clear();
+  return halt;
 }
 
 /**
