@@ -361,6 +361,19 @@ advance(const std::string& parameter_file) {
       log_one(trace) << ".done" << std::endl;
     }
 
+    // halted-pendulum relaxation: track the kinetic energy every iteration
+    // and zero the velocities at its maxima
+    if (halted_pendulum_relaxation and physics::iteration < relaxation_steps) {
+      bs.get_all(analysis::compute_total_kinetic_energy);
+      if (analysis::hpr_halt_now()) {
+        bs.apply_all([](body & pt) {
+          const point_t zero = 0.0;
+          pt.setVelocity(zero);
+          pt.setVelocityhalf(zero);
+        });
+      }
+    }
+
     // Compute and output scalar reductions and diagnostic
     // printf("Saving scalar output...\n");
     analysis::scalar_output(bs,rank);
