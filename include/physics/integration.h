@@ -168,11 +168,13 @@ leapfrog_drift(body & source) {
      }
   }
   else if (use_spherical_reflective_walls
-       and physics::iteration < relaxation_steps
+       and physics::iteration <= relaxation_steps
        and (inner_spherical_reflective_wall > 0.
          or outer_spherical_reflective_wall > 0.)) {
     // relaxation: reflect the particle from the spherical walls if the
-    // drift takes it beyond them
+    // drift takes it beyond them. Also in the last drift, iteration =
+    // relaxation_steps (= final_iteration of a relaxation run), which has
+    // no relaxation terms: its output is the relaxed configuration
     const double r_in = inner_spherical_reflective_wall,
                 r_out = outer_spherical_reflective_wall;
     point_t vel = source.getVelocity();
