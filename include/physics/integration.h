@@ -98,6 +98,63 @@ leapfrog_kick_e(body & source) {
 }
 
 /**
+ * @brief      Cartesian velocity of a particle at pos activated with the
+ *             spherical components (vr, vth, vphi) of the inflow
+ *             (INACTIVE particles store them in the velocity slots)
+ *             TODO: the vphi terms (as in the original activation) are to
+ *             be revisited: the azimuthal unit vector is (-sin phi, cos phi, 0)
+ */
+inline point_t
+inactive_velocity(const point_t & pos, const double vr, const double vth,
+                  const double vphi) {
+  const double
+    R2 = pos[0]*pos[0] + pos[1]*pos[1],
+    R = sqrt(R2 + 1e-12),
+    r = sqrt(R2 + pos[2]*pos[2] + 1e-12),
+    cos_phi = pos[0]/R,    sin_phi = pos[1]/R,
+    cos_tht = pos[2]/r,    sin_tht = R/r;
+  return point_t{vr*sin_tht*cos_phi + vth*cos_tht*cos_phi + vphi*cos_phi,
+                 vr*sin_tht*sin_phi + vth*cos_tht*sin_phi + vphi*sin_phi,
+                 vr*cos_tht - vth*sin_tht};
+}
+
+/**
+ * @brief      Lid method (lid_method = yes, see params.h): at t_L, move an
+ *             INACTIVE particle from r' to its continuation radius
+ *             r_g = 2 R_b - R_b^2/r' and activate it with the interior state
+ *             of the lid data at r_g. The density is a first guess for the
+ *             smoothing length; the driver recomputes it.
+ *
+ * @return     true if the particle was activated
+ */
+bool
+lid_activate(body & source) {
+  if (source.state() != INACTIVE) return false;
+  const double R_b = influx::extraction_radius;
+  const point_t pos = source.coordinates();
+  const double r_p = flecsph::magnitude(pos),
+               r_g = std::max(2.*R_b - R_b*R_b/r_p, 0.);
+  const point_t n = (r_p > 0.) ? point_t(pos/r_p) : point_t{0., 0., 1.},
+                pos_g = r_g*n;
+  const double theta = acos(std::max(-1., std::min(1., n[2]))),
+               phi = atan2(n[1], n[0]);
+  const auto gp = influx::lid_interpolator(r_g, theta, phi);
+
+  source.set_coordinates(pos_g);
+  const point_t vel = inactive_velocity(pos_g, gp.vr*C_LIGHT_CGS,
+                        gp.vth*C_LIGHT_CGS, gp.vphi*C_LIGHT_CGS);
+  source.setVelocity(vel);
+  source.setVelocityhalf(vel);
+  source.setDensity(gp.rho);
+  source.setPressure(gp.pres);
+  source.setInternalenergy(gp.uint);
+  eos::compute_entropy(source);
+  source.set_radius(cbrt(source.mass()/gp.rho)*sph_eta*kernels::kernel_width);
+  source.set_state(NONE);
+  return true;
+}
+
+/**
  * @brief      Leapfrog: drift
  *             r^{n+1} = r^{n} + v^{n+1/2} * dt
  *
@@ -142,9 +199,7 @@ leapfrog_drift(body & source) {
         vr = gp.vr*C_LIGHT_CGS;
       }
       //printf("for particle %08d vr_old=%12.5e, vr_new=%12.5e\n",source.id(),vr/C_LIGHT_CGS, gp.vr*C_LIGHT_CGS);
-      vel[0] = vr*sin_tht*cos_phi + vth*cos_tht*cos_phi + vphi*cos_phi,
-      vel[1] = vr*sin_tht*sin_phi + vth*cos_tht*sin_phi + vphi*sin_phi,
-      vel[2] = vr*cos_tht - vth*sin_tht;
+      vel = inactive_velocity(pos, vr, vth, vphi);
       source.setVelocity(vel);
       source.setVelocityhalf(vel);
       // take step with proper velocities for remainder of time step

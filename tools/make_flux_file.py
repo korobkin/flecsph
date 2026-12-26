@@ -3,7 +3,7 @@
 Create an HDF5 flux file (unfolded, spherically symmetric, constant flux
 velocity) from a FleCSPH parameter file.
 
-Usage:  make_flux_file.py <parameter-file.par> [--force]
+Usage:  make_flux_file.py <parameter-file.par> [--lid <lid-parameter-file.par>] [--force]
 
 The density is the "shell" profile of include/physics/density_profiles.h
 (see doc/shell_profile.ipynb), normalized in the same way as in the ID
@@ -55,6 +55,27 @@ Thermodynamics follow the polytropic EoS of FleCSPH (eos.h):
 
 Layout of the output: 3D datasets with shape (Ntheta, Nphi, Nr) and 1D grids
 "theta", "phi", "r" [cm]; velocities are in units of c.
+
+Lid (--lid, for lid_method = yes): the flux ends at the lid time t_L, and the
+interior r < R_b at t_L is written to the group "lid", with the same angular
+grid and dataset names as the flux, the radial grid "r" [cm] of the physical
+radius inside R_b, and the attributes
+  time               t_L = (R - R_b)/(flow_velocity c) [s]: the end of the
+                     flux, on the clock of the flux file (zero at the start
+                     of the evolution); R = sphere_radius
+  extraction_radius  R_b [cm]
+The lid parameter file is the one of the interior (lid) relaxation:
+  density_profile     "from_file", required
+  input_density_file  1D table of the interior at t_L, x = r/R_b, with the
+                      radial velocity [c] in column 5 (required)
+  sphere_radius       R_b [cm], required
+  rho_initial         maximal density of the interior [g/cm^3], required
+  eos_type, poly_gamma, pressure_initial, initial_abar
+                      the same polytrope as the flux (same gamma and K)
+The flux must be "from_file" and start at R_b (the hole of the table ends at
+x = R_b/R); if the flux parameter file has spherical reflective walls, they
+must be at R_b and R. The masses of the flux (r >= R_b), of the lid and their
+sum are reported.
 """
 import argparse
 import os
@@ -248,6 +269,75 @@ class Table:
         self.scale = self.rho.max()  # density scale, as in FleCSPH
 
 
+def thermo(rho, gamma, K, abar, vr):
+    """Datasets of a polytropic profile (see above); vr in units of c"""
+    eps = K * rho**(gamma - 1) / (gamma - 1)
+    fields = {
+        "density": rho,
+        "pressure": K * rho**gamma,
+        "int_energy": eps,
+        "eps": eps,
+        "temperature": AMU * abar * (gamma - 1) * eps / K_B,
+        "radial_vel": vr,
+        "theta_vel": np.zeros(rho.size),
+        "phi_vel": np.zeros(rho.size),
+    }
+    fields.update({k: np.full(rho.size, c) for k, c in CONSTANTS.items()})
+    return fields
+
+
+def shell_mass_tab(r, rho):
+    """Mass [g] of a tabulated profile rho(r) (trapezoidal rule)"""
+    return np.sum(4 * np.pi * 0.5 * (r[1:]**2 * rho[1:] + r[:-1]**2 * rho[:-1])
+                  * np.diff(r))
+
+
+def read_lid(fname, R, v, gamma, K, par):
+    """Interior (lid) profile from the lid parameter file (see above)"""
+    lp = read_parameter_file(fname)
+    required = ["density_profile", "input_density_file", "sphere_radius",
+                "rho_initial", "eos_type"]
+    missing = [k for k in required if k not in lp]
+    if missing:
+        sys.exit(f"ERROR: missing in {fname}: {', '.join(missing)}")
+    if lp["density_profile"].lower().replace(" ", "_") != "from_file":
+        sys.exit(f'ERROR: {fname}: the lid needs density_profile = "from_file"')
+    if lp["eos_type"].lower() != "polytropic":
+        sys.exit(f'ERROR: {fname}: only eos_type = "polytropic" is supported')
+
+    def num(key):
+        return float(lp.get(key, DEFAULTS.get(key)))
+
+    R_b, rho0 = num("sphere_radius"), num("rho_initial")
+    if not 0 < R_b < R:
+        sys.exit(f"ERROR: {fname}: need 0 < sphere_radius = R_b < {R:.7e} cm "
+                 "(the outer radius of the flux)")
+    g_lid, P_lid = num("poly_gamma"), num("pressure_initial")
+    K_lid = P_lid / rho0**g_lid
+    if abs(g_lid - gamma) > 1e-12 or abs(K_lid / K - 1) > 1e-8:
+        sys.exit(f"ERROR: {fname}: the lid polytrope (gamma = {g_lid:g}, "
+                 f"K = {K_lid:.10g}) differs from the flux one (gamma = "
+                 f"{gamma:g}, K = {K:.10g})")
+    # the flux relaxation walls, if any, must be at R_b and R
+    if par.get("use_spherical_reflective_walls", "no").lower() == "yes":
+        for key, val in (("inner_spherical_reflective_wall", R_b),
+                         ("outer_spherical_reflective_wall", R)):
+            w = float(par.get(key, 0.0))
+            if w > 0 and abs(w / val - 1) > 1e-8:
+                sys.exit(f"ERROR: {key} = {w:.10e} cm, expected {val:.10e} cm "
+                         "(R_b of the lid and the end of the flux)")
+    table = Table(lp["input_density_file"])
+    if table.vr is None:
+        sys.exit(f"ERROR: {lp['input_density_file']}: the lid table needs the "
+                 "radial velocity [c] in column 5")
+    if abs(table.x[0]) > 1e-12 or abs(table.x[-1] - 1) > 1e-12:
+        sys.exit(f"ERROR: {lp['input_density_file']}: the lid table must span "
+                 "x = r/R_b = 0..1")
+    return {"R_b": R_b, "r": table.x * R_b,
+            "rho": rho0 * table.rho / table.scale, "vr": table.vr.copy(),
+            "abar": num("initial_abar"), "time": (R - R_b) / (v * C_LIGHT)}
+
+
 def radial_grid(R, shell):
     """Piecewise-uniform grid with nodes exactly at the edges and joints"""
     edges = (shell.edges if hasattr(shell, "edges")
@@ -274,6 +364,10 @@ def main():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("parfile", help="FleCSPH parameter file (*.par)")
+    ap.add_argument("--lid", metavar="LIDPAR",
+                    help="parameter file of the interior (lid) relaxation: "
+                         "write the group \"lid\" with the interior at the "
+                         "end of the flux t_L (see above)")
     ap.add_argument("-f", "--force", action="store_true",
                     help="overwrite the output file if it exists")
     if len(sys.argv) == 1:
@@ -357,19 +451,17 @@ def main():
     phi = (np.arange(NPHI) + 0.5) * 2 * np.pi / NPHI
     shape = (NTHETA, NPHI, r.size)
 
-    pressure = K * rho**gamma
-    eps = K * rho**(gamma - 1) / (gamma - 1)
-    fields = {
-        "density": rho,
-        "pressure": pressure,
-        "int_energy": eps,
-        "eps": eps,
-        "temperature": AMU * num("initial_abar") * (gamma - 1) * eps / K_B,
-        "radial_vel": vr,
-        "theta_vel": np.zeros(r.size),
-        "phi_vel": np.zeros(r.size),
-    }
-    fields.update({k: np.full(r.size, c) for k, c in CONSTANTS.items()})
+    fields = thermo(rho, gamma, K, num("initial_abar"), vr)
+
+    lid = None
+    if args.lid:
+        if profile != "from_file":
+            sys.exit('ERROR: --lid needs the flux density_profile = "from_file"')
+        lid = read_lid(args.lid, R, v, gamma, K, par)
+        if np.any(rho[r < lid["R_b"] * (1 - 1e-9)] > 0):
+            sys.exit("ERROR: the flux table has mass inside R_b = "
+                     f"{lid['R_b']:.7e} cm: with the lid, its hole must end at R_b")
+        lid_fields = thermo(lid["rho"], gamma, K, lid["abar"], lid["vr"])
 
     with h5py.File(output, "w") as f:
         f.create_dataset("r", data=r)
@@ -377,6 +469,16 @@ def main():
         f.create_dataset("phi", data=phi)
         for name, prof in fields.items():
             f.create_dataset(name, data=np.broadcast_to(prof, shape))
+        if lid is not None:
+            g = f.create_group("lid")
+            g.attrs["time"] = lid["time"]
+            g.attrs["extraction_radius"] = lid["R_b"]
+            g.create_dataset("r", data=lid["r"])
+            g.create_dataset("theta", data=theta)
+            g.create_dataset("phi", data=phi)
+            lid_shape = (NTHETA, NPHI, lid["r"].size)
+            for name, prof in lid_fields.items():
+                g.create_dataset(name, data=np.broadcast_to(prof, lid_shape))
 
     print(f"written: {output}  (Ntheta, Nphi, Nr) = {shape}")
     print(f"  EoS: polytropic, gamma = {gamma:g}, K = {K:.6g} (cgs), "
@@ -434,6 +536,15 @@ def main():
               f"{r[min(nz[-1] + 1, r.size - 1)]:.7e} cm, "
               f"max density {rho.max():.6g} g/cm^3")
         print(f"  total mass            : {dm.sum() / M_SUN:.6g} Msun")
+        if lid is not None:
+            ib = np.searchsorted(r, lid["R_b"] * (1 - 1e-12))
+            M_flux = shell_mass_tab(r[ib:], rho[ib:])
+            M_int = shell_mass_tab(lid["r"], lid["rho"])
+            print(f"  lid                   : {args.lid}, R_b = {lid['R_b']:.7e} cm, "
+                  f"t_L = {lid['time']:.7e} s, {lid['r'].size} nodes, "
+                  f"max density {lid['rho'].max():.6g} g/cm^3")
+            print(f"  mass [Msun]           : flux (r >= R_b) {M_flux / M_SUN:.6g}, "
+                  f"lid {M_int / M_SUN:.6g}, total {(M_flux + M_int) / M_SUN:.6g}")
 
 
 if __name__ == "__main__":

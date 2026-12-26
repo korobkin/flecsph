@@ -892,6 +892,170 @@ init_read_hdf5_flux_file() {
 } // init_read_hdf5_flux_file()
 
 /**
+* Lid of the inflow boundary (lid_method = yes, see params.h): the interior
+* r < R_b at the end of the flux t_L, from the group "lid" of the HDF5 flux
+* file (written by tools/make_flux_file.py --lid), with the attributes "time"
+* (t_L [s], on the clock of the flux file) and "extraction_radius" (R_b [cm]).
+* The 3D datasets have the shape (Ntheta, Nphi, Nr), velocities in units of c,
+* on the radial grid "r" [cm] and the cell centers theta_j = (j + 1/2) pi/Ntheta,
+* phi_k = (k + 1/2) 2 pi/Nphi. The interpolation is trilinear: constant beyond
+* the outermost nodes in r and theta, periodic in phi.
+*/
+static double lid_time = -1.0;              // t_L [s]; < 0: no lid data
+static double lid_extraction_radius = 0.0;  // R_b of the lid [cm]
+static bool lid_applied = false;            // set when the lid is applied
+static std::vector<double> lid_r, lid_theta;
+static size_t LID_NR = 0, LID_NTHETA = 0, LID_NPHI = 0;
+static std::vector<grid_data_point_t> lid_data;
+
+inline size_t
+lid_index(const size_t ir, const size_t jth, const size_t kphi) {
+  return kphi + LID_NPHI*(jth + LID_NTHETA*ir);
+}
+
+/**
+* @brief   Reads a scalar double attribute of an HDF5 object
+*/
+inline double
+read_double_attribute(const hid_t file_id, const char * obj, const char * name) {
+  double val = 0.0;
+  const hid_t attr = H5Aopen_by_name(file_id, obj, name, H5P_DEFAULT, H5P_DEFAULT);
+  if (attr < 0 or H5Aread(attr, H5T_NATIVE_DOUBLE, &val) < 0) {
+    log_one(error) << "cannot read the attribute '" << name << "' of '"
+                   << obj << "'" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  H5Aclose(attr);
+  return val;
+}
+
+/**
+* @brief   Mass [g] of the lid data: trapezoidal rule in r, the cell values
+*          in theta and phi (solid angle of the cell j: cos(j pi/Ntheta) -
+*          cos((j+1) pi/Ntheta), exact for a spherically symmetric profile)
+*/
+double
+lid_mass() {
+  const double dphi = 2.*M_PI/LID_NPHI;
+  double mass = 0.0;
+  for (size_t ir = 1; ir < LID_NR; ++ir) {
+    const double r0 = lid_r[ir-1], r1 = lid_r[ir];
+    for (size_t jth = 0; jth < LID_NTHETA; ++jth) {
+      const double dmu = cos(jth*M_PI/LID_NTHETA) - cos((jth + 1)*M_PI/LID_NTHETA);
+      for (size_t kphi = 0; kphi < LID_NPHI; ++kphi)
+        mass += 0.5*(r0*r0*lid_data[lid_index(ir-1,jth,kphi)].rho
+                   + r1*r1*lid_data[lid_index(ir,jth,kphi)].rho)
+              * (r1 - r0)*dmu*dphi;
+    }
+  }
+  return mass;
+}
+
+/**
+* @brief   Reads the group "lid" of the HDF5 flux file fname
+*/
+void
+read_lid(const char * fname) {
+  hid_t file_id = h5aux::H5P_openFile(fname, H5F_ACC_RDONLY);
+  if (H5Lexists(file_id, "lid", H5P_DEFAULT) <= 0) {
+    log_one(error) << "no group 'lid' in the flux file '" << fname
+                   << "' (make_flux_file.py --lid)" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  lid_time = read_double_attribute(file_id, "lid", "time");
+  lid_extraction_radius = read_double_attribute(file_id, "lid", "extraction_radius");
+
+  hsize_t dims[3];
+  int ndims;
+  h5aux::H5D_getDimensions(file_id, "lid/density", &ndims, dims);
+  LID_NTHETA = dims[0];
+  LID_NPHI = dims[1];
+  LID_NR = dims[2];
+  if (ndims != 3 or LID_NR < 2 or LID_NTHETA < 1 or LID_NPHI < 1) {
+    log_one(error) << "lid: invalid dimensions of 'lid/density'" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  lid_r.resize(LID_NR);
+  lid_theta.resize(LID_NTHETA);
+  h5aux::H5D_readDataset(file_id, "lid/r", lid_r.data());
+  h5aux::H5D_readDataset(file_id, "lid/theta", lid_theta.data());
+
+  const size_t N = LID_NR*LID_NTHETA*LID_NPHI;
+  std::vector<double> rho(N), p(N), ie(N), temp(N), ye(N), vr(N), vt(N), vp(N);
+  h5aux::H5D_read3DDataset(file_id, "lid/density", rho.data());
+  h5aux::H5D_read3DDataset(file_id, "lid/pressure", p.data());
+  h5aux::H5D_read3DDataset(file_id, "lid/int_energy", ie.data());
+  h5aux::H5D_read3DDataset(file_id, "lid/temperature", temp.data());
+  h5aux::H5D_read3DDataset(file_id, "lid/y_e", ye.data());
+  h5aux::H5D_read3DDataset(file_id, "lid/radial_vel", vr.data());
+  h5aux::H5D_read3DDataset(file_id, "lid/theta_vel", vt.data());
+  h5aux::H5D_read3DDataset(file_id, "lid/phi_vel", vp.data());
+  H5Fclose(file_id);
+
+  lid_data.resize(N);
+  for (size_t jth = 0; jth < LID_NTHETA; ++jth)
+  for (size_t kphi = 0; kphi < LID_NPHI; ++kphi)
+  for (size_t ir = 0; ir < LID_NR; ++ir) {
+    const size_t from = ir + LID_NR*(kphi + LID_NPHI*jth);
+    auto & gp = lid_data[lid_index(ir,jth,kphi)];
+    gp.rho  = rho[from];
+    gp.pres = p[from];
+    gp.uint = ie[from];
+    gp.temp = temp[from];
+    gp.ye   = ye[from];
+    gp.vr   = vr[from];
+    gp.vth  = vt[from];
+    gp.vphi = vp[from];
+  }
+
+  log_one(info) << "lid: t_L = " << lid_time << " s, R_b = "
+                << lid_extraction_radius << " cm, (Ntheta, Nphi, Nr) = ("
+                << LID_NTHETA << ", " << LID_NPHI << ", " << LID_NR
+                << "), mass " << lid_mass()/M_SUN_CGS << " [Msun]" << std::endl;
+}
+
+/**
+* @brief   Interpolates the lid data at (r, theta, phi)
+*/
+grid_data_point_t
+lid_interpolator(const double r, const double theta, const double phi) {
+  // bracket x in the nodes v[0..n-1] (clamped): v[i] <= x <= v[i+1], weight f
+  auto bracket = [](const double x, const std::vector<double> & v,
+                    size_t & i, double & f) {
+    const size_t n = v.size();
+    if (n == 1 or x <= v[0]) { i = 0; f = 0.0; return; }
+    if (x >= v[n-1]) { i = n - 2; f = 1.0; return; }
+    i = interp::get_index(x, v);
+    if (i > n - 2) i = n - 2;
+    f = (x - v[i])/(v[i+1] - v[i]);
+  };
+  size_t ir, jth;
+  double f1, g1;
+  bracket(r, lid_r, ir, f1);
+  bracket(theta, lid_theta, jth, g1);
+  const size_t ir1 = std::min(ir + 1, LID_NR - 1),
+              jth1 = std::min(jth + 1, LID_NTHETA - 1);
+
+  const double dphi = 2.*M_PI/LID_NPHI;
+  double ph = fmod(phi, 2.*M_PI);
+  if (ph < 0) ph += 2.*M_PI;
+  const double u = ph/dphi - 0.5;
+  const double kf = floor(u), h1 = u - kf;
+  const size_t kphi = ((long)kf % (long)LID_NPHI + LID_NPHI) % LID_NPHI,
+              kphi1 = (kphi + 1) % LID_NPHI;
+
+  const double f0 = 1. - f1, g0 = 1. - g1, h0 = 1. - h1;
+  return f0*g0*h0*lid_data[lid_index(ir, jth, kphi)]
+       + f0*g0*h1*lid_data[lid_index(ir, jth, kphi1)]
+       + f0*g1*h0*lid_data[lid_index(ir, jth1,kphi)]
+       + f0*g1*h1*lid_data[lid_index(ir, jth1,kphi1)]
+       + f1*g0*h0*lid_data[lid_index(ir1,jth, kphi)]
+       + f1*g0*h1*lid_data[lid_index(ir1,jth, kphi1)]
+       + f1*g1*h0*lid_data[lid_index(ir1,jth1,kphi)]
+       + f1*g1*h1*lid_data[lid_index(ir1,jth1,kphi1)];
+}
+
+/**
 * @brief   Initialize the influx namespace
 *
 */
@@ -913,6 +1077,29 @@ init() {
       log_one(info) << "reading ASCII flux files at '"
                 << input_flux_files << "'" << std::endl;
       init_read_ascii_flux_files();
+  }
+
+  if (lid_method) {
+    if (not input_flux_unfolded_in_hdf5) {
+      log_one(error) << "lid_method needs an HDF5 flux file with the group "
+                        "'lid'" << std::endl;
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    if (not adaptive_timestep) { // the timestep lands on t_L
+      log_one(error) << "lid_method needs adaptive_timestep" << std::endl;
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    read_lid(input_flux_files);
+    // the lid must close the flux: same R_b, t_L = end of the flux
+    const double t_end = grid_times.back();
+    if (std::abs(lid_extraction_radius/extraction_radius - 1.) > 1e-8
+        or std::abs(lid_time - t_end) > 1e-8*std::abs(t_end)) {
+      log_one(error) << "lid: R_b = " << lid_extraction_radius << " cm, t_L = "
+                     << lid_time << " s do not match the flux: R_b = "
+                     << extraction_radius << " cm, end of the flux "
+                     << t_end << " s" << std::endl;
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
   }
 
   //exit(0); // DEBUG

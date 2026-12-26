@@ -84,7 +84,8 @@ namespace ghost {
 
 inline bool
 enabled() {
-  return enable_inflow and inflow_ghost_correction;
+  return enable_inflow and inflow_ghost_correction
+     and not influx::lid_applied; // no INACTIVE particles after the lid
 }
 
 // position in the continuation space
@@ -1456,6 +1457,16 @@ set_adaptive_timestep(std::vector<body> & bodies) {
       totaltime_next = std::min(totaltime_next, t_h5data_output);
     }
   }
+  // lid method: land on t_L, in two equal steps if it is less than two
+  // steps away (no tiny step)
+  if (lid_method and not influx::lid_applied and totaltime < influx::lid_time) {
+    const double rest = influx::lid_time - totaltime;
+    if (rest <= dt)
+      totaltime_next = std::min(totaltime_next, influx::lid_time);
+    else if (rest < 2.*dt)
+      totaltime_next = std::min(totaltime_next, totaltime + .5*rest);
+  }
+
   dt = totaltime_next - totaltime;
 
 }

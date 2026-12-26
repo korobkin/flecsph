@@ -559,14 +559,16 @@ scalar_output(body_system<double, gdimension> & bs, const int rank) {
 } // scalar output
 
 /**
- * @brief Periodic output to an h5part file
+ * @brief Periodic output to an h5part file (or now, if force)
  */
 void
-h5data_output(body_system<double, gdimension> & bs, const int rank) {
+h5data_output(body_system<double, gdimension> & bs, const int rank,
+              const bool force = false) {
   using namespace param;
   using namespace physics;
 
-  if (out_h5data_dt > 0.0) { // output by time
+  if (force) ;
+  else if (out_h5data_dt > 0.0) { // output by time
     if (totaltime < t_h5data_output) {
       return;
     }

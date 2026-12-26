@@ -1091,6 +1091,31 @@ DECLARE_PARAM(bool, enable_inflow, false)
 DECLARE_PARAM(bool, inflow_ghost_correction, false)
 #endif
 
+//- lid of the inflow boundary: the flux ends at the lid time t_L (the
+//  attribute "time" of the group "lid" of the flux file), and at t_L all
+//  INACTIVE particles are moved to their continuation radius
+//  r_g = 2 R_b - R_b^2/r' and activated with the interior state of the group
+//  "lid" (the interior r < R_b at t_L); then the inflow boundary is off.
+//  See make_flux_file.py --lid and density_sideris_spherical.ipynb.
+#ifndef lid_method
+DECLARE_PARAM(bool, lid_method, false)
+#endif
+
+//- lid method, inversion generator: prefix and iteration of the relaxed
+//  interior (lid) particles; empty prefix means no lid particles
+#ifndef lid_initial_data_prefix
+DECLARE_STRING_PARAM(lid_initial_data_prefix, "")
+#endif
+#ifndef lid_initial_iteration
+DECLARE_PARAM(int64_t, lid_initial_iteration, 0)
+#endif
+
+//- lid method, inversion generator: maximum relative mismatch of the
+//  lid and flux particle masses, and of the particle and the data totals
+#ifndef lid_method_particle_mass_mismatch
+DECLARE_PARAM(double, lid_method_particle_mass_mismatch, 0.05)
+#endif
+
 //- file pattern for input flux files (see influx.h for format)
 #ifndef input_flux_files
 DECLARE_STRING_PARAM(input_flux_files, "")
@@ -1976,6 +2001,18 @@ set_param(const std::string & param_name, const std::string & param_value) {
 
 #ifndef inflow_ghost_correction
   READ_BOOLEAN_PARAM(inflow_ghost_correction)
+#endif
+#ifndef lid_method
+  READ_BOOLEAN_PARAM(lid_method)
+#endif
+#ifndef lid_initial_data_prefix
+  READ_STRING_PARAM(lid_initial_data_prefix)
+#endif
+#ifndef lid_initial_iteration
+  READ_NUMERIC_PARAM(lid_initial_iteration)
+#endif
+#ifndef lid_method_particle_mass_mismatch
+  READ_NUMERIC_PARAM(lid_method_particle_mass_mismatch)
 #endif
 
 #ifndef input_flux_files

@@ -37,9 +37,46 @@ using namespace io;
 void
 print_usage() {
   std::cout << "\"Invert\" particle configuration to create a compactified\n"
-            << "initial data (such as the one made by Brendan)\n"
+            << "initial data (such as the one made by Brendan); with\n"
+            << "lid_initial_data_prefix, also add the relaxed interior (lid)\n"
+            << "particles (lid_method, see params.h)\n"
             << "Usage: ./kn_ejecta_3d_generator <parameter-file.par>"
             << std::endl;
+}
+
+//
+// mass [g] of the flux data for r >= R_b (trapezoidal rule in r, cell
+// values in theta and phi, as tools/make_flux_file.py)
+//
+double
+flux_mass(const char * fname, const double R_b) {
+  hid_t file_id = h5aux::H5P_openFile(fname, H5F_ACC_RDONLY);
+  hsize_t dims[3];
+  int ndims;
+  h5aux::H5D_getDimensions(file_id, "density", &ndims, dims);
+  const size_t NTH = dims[0], NPH = dims[1], NR = dims[2];
+  std::vector<double> r(NR), theta(NTH), rho(NTH*NPH*NR);
+  h5aux::H5D_readDataset(file_id, "r", r.data());
+  h5aux::H5D_readDataset(file_id, "theta", theta.data());
+  h5aux::H5D_read3DDataset(file_id, "density", rho.data());
+  H5Fclose(file_id);
+
+  const size_t ib = std::lower_bound(r.begin(), r.end(), R_b*(1. - 1e-12))
+                  - r.begin();
+  const double dphi = 2.*M_PI/NPH;
+  double mass = 0.0;
+  for (size_t j = 0; j < NTH; ++j) {
+    const double th0 = (j == 0) ? 0. : .5*(theta[j-1] + theta[j]),
+                 th1 = (j == NTH-1) ? M_PI : .5*(theta[j] + theta[j+1]),
+                 dmu = cos(th0) - cos(th1);
+    for (size_t k = 0; k < NPH; ++k)
+    for (size_t i = ib + 1; i < NR; ++i) {
+      const size_t i0 = i - 1 + NR*(k + NPH*j), i1 = i0 + 1;
+      mass += .5*(r[i-1]*r[i-1]*rho[i0] + r[i]*r[i]*rho[i1])
+            * (r[i] - r[i-1])*dmu*dphi;
+    }
+  }
+  return mass;
 }
 
 //
@@ -84,6 +121,110 @@ set_derived_params() {
 
 }
 
+//
+// lid method: add the relaxed interior (lid) particles. A lid particle at
+// r_rel < R_b (direction n) drifts INACTIVE with the constant speed
+// w = v_r(R_b, t_L, n) of the flux at its end t_L. Its mirror radius
+// r~(t) = 2 R_b - r_rel + w (t_L - t), at r' = R_b^2/r~, maps to the ghost
+// radius r_g = 2 R_b - R_b^2/r' = r_rel at t_L, where the driver activates
+// it with the lid data. Lid ids follow the flux ids. Aborts if the mean
+// particle masses or the particle and data totals of the flux and of the
+// lid differ by more than lid_method_particle_mass_mismatch.
+//
+template <class THERMO>
+void
+add_lid_particles(const std::vector<body> & flux_particles,
+                  std::vector<body> & new_particles,
+                  THERMO set_thermo) {
+  using namespace param;
+  const double R_b = sphere_radius, c = C_LIGHT_CGS;
+
+  influx::read_lid(input_density_file);
+  const double t_L = influx::lid_time;
+  if (std::abs(influx::lid_extraction_radius/R_b - 1.) > 1e-8) {
+    log_one(error) << "lid: R_b = " << influx::lid_extraction_radius
+                   << " cm of the lid data differs from sphere_radius = "
+                   << R_b << " cm" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+
+  int64_t id_shift = 0;
+  for (const auto & pt : flux_particles)
+    id_shift = std::max(id_shift, (int64_t)pt.id() + 1);
+  double m_flux = 0.0;
+  for (const auto & pt : new_particles) m_flux += pt.mass();
+  const size_t n_flux = new_particles.size();
+
+  body_system<double, gdimension> bs_lid;
+  bs_lid.read_bodies(lid_initial_data_prefix, "", lid_initial_iteration);
+  double m_lid = 0.0;
+  size_t n_lid = 0;
+  for (auto pt : bs_lid.getLocalbodies()) {
+    const point_t rp = pt.coordinates();
+    const double r_rel = flecsph::magnitude(rp);
+    if (not (r_rel < R_b)) {
+      log_one(error) << "lid: particle " << pt.id() << " at r = " << r_rel
+                     << " cm is outside R_b = " << R_b << " cm" << std::endl;
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    const point_t n = (r_rel > 0.) ? point_t(rp/r_rel) : point_t{0., 0., 1.};
+    const double theta = acos(std::max(-1., std::min(1., n[2]))),
+                 phi = atan2(n[1], n[0]);
+
+    // drift speed: the flux velocity at R_b at t_L (end of the flux data)
+    const point_t r_end = (R_b + flow_velocity*c*t_L*(1. - 1e-12))*n;
+    const double w =
+      density_profiles::Q_ndim_from_data_grid(r_end, density_profiles::vr_interp)*c;
+    if (not (w > 0.)) {
+      log_one(error) << "lid: no outflow at the end of the flux (v_r = "
+                     << w/c << " c) at theta = " << theta << ", phi = "
+                     << phi << std::endl;
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    const double r_mir = 2.*R_b - r_rel + w*t_L,   // r~ at t = 0
+                 r_inv = R_b*R_b/r_mir;
+    pt.set_coordinates(r_inv*n);
+    pt.setVelocity(point_t{w, 0., 0.});
+    pt.set_state(INACTIVE);
+    pt.set_id(pt.id() + id_shift);
+
+    // inverted density: the shift and reflection r_rel -> r~ keep the
+    // radial mass distribution, rho~ = rho_L (r_rel/r~)^2; the inversion
+    // multiplies by (R_b/r')^6
+    const auto gp = influx::lid_interpolator(r_rel, theta, phi);
+    set_thermo(pt, gp.rho*SQ(r_rel/r_mir)*std::pow(R_b/r_inv, 6), gp.uint);
+    m_lid += pt.mass();
+    ++n_lid;
+    new_particles.push_back(pt);
+  }
+
+  // mass checks
+  const double tol = lid_method_particle_mass_mismatch,
+               M_flux = flux_mass(input_density_file, R_b),
+               M_lid = influx::lid_mass(),
+               mbar_flux = m_flux/n_flux, mbar_lid = m_lid/n_lid;
+  log_one(info) << "lid: " << n_lid << " particles, ids from " << id_shift
+                << "; mean particle mass lid/flux = " << mbar_lid/mbar_flux
+                << std::endl;
+  log_one(info) << "lid: mass [Msun] flux " << m_flux/M_SUN_CGS
+                << " (data " << M_flux/M_SUN_CGS << "), lid "
+                << m_lid/M_SUN_CGS << " (data " << M_lid/M_SUN_CGS
+                << "), total " << (m_flux + m_lid)/M_SUN_CGS << std::endl;
+  bool ok = true;
+  auto check = [&](const char * what, const double a, const double b) {
+    if (std::abs(a/b - 1.) > tol) {
+      log_one(error) << "lid: " << what << " mismatch " << a/b - 1.
+                     << " exceeds lid_method_particle_mass_mismatch = "
+                     << tol << std::endl;
+      ok = false;
+    }
+  };
+  check("mean particle mass (lid/flux)", mbar_lid, mbar_flux);
+  check("flux mass (particles/data)", m_flux, M_flux);
+  check("lid mass (particles/data)", m_lid, M_lid);
+  if (not ok) MPI_Abort(MPI_COMM_WORLD, 1);
+}
+
 int
 main(int argc, char * argv[]) {
   using namespace param;
@@ -113,6 +254,23 @@ main(int argc, char * argv[]) {
   auto & particles = bs.getLocalbodies();
   std::vector<body> new_particles{};
 
+
+  // density, specific internal energy, EOS and smoothing length
+  auto set_thermo = [](body & pt, const double rho, const double eps) {
+    if (eos_type == eos_polytropic) {
+      pt.setDensity(rho_initial);
+      pt.setPressure(pressure_initial);
+      eos::compute_entropy(pt);
+    }
+    pt.setDensity(rho);
+    pt.setInternalenergy(eps);
+    pt.setAbar(initial_abar);
+    pt.setElectronfraction(initial_zbar/initial_abar);
+    eos::compute_pressure(pt);
+    eos::compute_temperature(pt);
+    pt.set_radius(std::cbrt(pt.mass()/rho)*param::sph_eta*kernels::kernel_width);
+    if (eos_type == eos_polytropic) eos::compute_internal_energy(pt);
+  };
 
   //printf("initial iteration passed to id generator is: %5d\n",initial_iteration);
   // go through the particles and set interpolated quantities
@@ -188,43 +346,16 @@ main(int argc, char * argv[]) {
        pt.setVelocity(newvel);
      }
 
-     if (eos_type == eos_polytropic) {
-        pt.setDensity(rho_initial);
-        pt.setPressure(pressure_initial);
-        eos::compute_entropy(pt);
-     }
-
      pt.set_state(outside ? NONE : INACTIVE);
-     double inv_corr = (sphere_radius*sphere_radius*sphere_radius*sphere_radius*sphere_radius*sphere_radius)/(r_inv*r_inv*r_inv*r_inv*r_inv*r_inv);
-     pt.setDensity(inv_corr*density_profiles::Q_ndim_from_data_grid(rp, density_profiles::rho_interp));
-     
-     //printf("%12.5e, %12.5e, %12.5e\n",rp[0],rp[1],rp[2]);
-     //testing interp when x and y =0
-     //if (std::abs(rp[0]) < 1e7 && std::abs(rp[1]) < 1e7)
-     //if (pt.id() == 313118 || pt.id() == 255012)
-       //printf("%06d, %12.5e, %12.5e, %12.5e, %2.5f, %2.5f\n",pt.id(),r,density_profiles::Q_ndim_from_data_grid(rp, density_profiles::rho_interp),vr/C_LIGHT_CGS, theta, phi);
-     //  printf("%06d, %2.5f, %2.5f\n",pt.id(),theta,phi);
-     // making sure the internal energy is specific internal energy (per mass):
-     pt.setInternalenergy(density_profiles::Q_ndim_from_data_grid(rp, density_profiles::eps_interp));
-     pt.setAbar(initial_abar);
-     pt.setElectronfraction(initial_zbar/initial_abar);
-     eos::compute_pressure(pt);
-     eos::compute_temperature(pt);
-
-     // Set smoothing length to a fraction of the extraction radius
-     double rho = pt.getDensity();
-     double mass = pt.mass();
-     pt.set_radius(std::cbrt(mass/rho)*param::sph_eta*kernels::kernel_width);
-
-     if (eos_type == eos_polytropic) eos::compute_internal_energy(pt);
-
-     //// pt.setElectronfraction(gp.ye);
-     // pt.setPressure(gp.pres);
-     // pt.setTemperature(gp.temp);
-
-     // eos::compute_entropy(pt);
+     const double inv_corr = std::pow(sphere_radius/r_inv, 6);
+     set_thermo(pt,
+       inv_corr*density_profiles::Q_ndim_from_data_grid(rp, density_profiles::rho_interp),
+       density_profiles::Q_ndim_from_data_grid(rp, density_profiles::eps_interp));
      new_particles.push_back(pt);
   }
+
+  if (strlen(lid_initial_data_prefix) > 0)
+    add_lid_particles(particles, new_particles, set_thermo);
 
   SET_PARAM(nparticles, new_particles.size());
   log_one(info) << "Number of particles: " << nparticles << std::endl;

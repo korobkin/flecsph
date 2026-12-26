@@ -139,6 +139,57 @@ set_derived_params() {
 // }
 
 
+/**
+ * @brief  Lid method (lid_method = yes, see params.h): at t_L, activate all
+ *         INACTIVE particles with the interior state of the lid data
+ *         (integration::lid_activate), switch the ghost correction off and
+ *         recompute density, forces and energy equations for the new
+ *         neighborhoods
+ */
+void
+apply_lid(body_system<double, gdimension> & bs) {
+  using namespace param;
+  uint64_t n_act = 0;
+  bs.apply_all([&](body & pt) {
+    if (not integration::lid_activate(pt)) return;
+    ++n_act;
+    if (sph_viscosity != visc_constant) viscosity::initialize_alpha(pt);
+  });
+  mpi_utils::reduce_sum(n_act);
+  influx::lid_applied = true;
+  log_one(info) << "lid: t = " << physics::totaltime << " s, activated "
+                << n_act << " particles, inflow boundary off" << std::endl;
+
+  // density and smoothing length for the new neighborhoods
+  bs.update_iteration();
+  bs.apply_in_smoothinglength(physics::compute_density_pressure_soundspeed);
+  bs.get_all(physics::compute_smoothinglength);
+  bs.update_iteration();
+  bs.apply_in_smoothinglength(physics::compute_density_pressure_soundspeed);
+  if (thermokinetic_formulation) bs.apply_all(physics::set_total_energy);
+  if (sph_viscosity != visc_constant)
+    bs.apply_in_smoothinglength(viscosity::compute_alpha);
+
+  // forces and energy equations
+  bs.reset_ghosts();
+  bs.apply_in_smoothinglength(physics::compute_acceleration);
+  if (evolve_internal_energy) {
+    for (int m=1; m<=pressure_updates_number;++m) {
+      bs.reset_ghosts();
+      if (thermokinetic_formulation) {
+        bs.apply_in_smoothinglength(physics::compute_dedt);
+        if (add_heating_source) bs.apply_all(physics::add_heatrate_dedt);
+        bs.apply_all(physics::recompute_pressure_soundspeed_thermokinetic);
+      }
+      else {
+        bs.apply_in_smoothinglength(physics::compute_dudt);
+        if (add_heating_source) bs.apply_all(physics::add_heatrate_dudt);
+        bs.apply_all(physics::recompute_pressure_soundspeed);
+      }
+    }
+  }
+}
+
 int
 advance(const std::string& parameter_file) {
 
@@ -350,6 +401,11 @@ advance(const std::string& parameter_file) {
       } // evolve internal energy
     } // not initial iteration
 
+    // lid method: the timestep lands on t_L (set_adaptive_timestep)
+    const bool lid_now = lid_method and not influx::lid_applied
+                     and physics::totaltime >= influx::lid_time;
+    if (lid_now) apply_lid(bs);
+
     if(sph_variable_h){
       log_one(trace) << "updating smoothing length" << std::endl;
       bs.get_all(physics::compute_smoothinglength);
@@ -379,7 +435,7 @@ advance(const std::string& parameter_file) {
     analysis::scalar_output(bs,rank);
     // printf("Done.\n");
     // printf("Saving hdf5 output...\n");
-    analysis::h5data_output(bs, rank);
+    analysis::h5data_output(bs, rank, lid_now);
     // printf("Done.\n");
     // printf("Saving diagnostic output...\n");
     diagnostic::output(bs,rank);
