@@ -139,8 +139,7 @@ add_lid_particles(const std::vector<body> & flux_particles,
   using namespace param;
   const double R_b = sphere_radius, c = C_LIGHT_CGS;
 
-  influx::read_lid(input_density_file);
-  const double t_L = influx::lid_time;
+  const double t_L = influx::lid_time;   // read in main()
   if (std::abs(influx::lid_extraction_radius/R_b - 1.) > 1e-8) {
     log_one(error) << "lid: R_b = " << influx::lid_extraction_radius
                    << " cm of the lid data differs from sphere_radius = "
@@ -251,6 +250,10 @@ main(int argc, char * argv[]) {
   body_system<double, gdimension> bs;
   assert(modify_initial_data); // this is a modifier, so "modify_initial_data" must be "yes"
   bs.read_bodies(initial_data_prefix, "", initial_iteration);
+  const bool with_lid = strlen(lid_initial_data_prefix) > 0;
+  if (with_lid) influx::read_lid(input_density_file);
+  // with the lid, the flux ends at t_L: r_L = R_b + flow_velocity t_L
+  const double r_L = sphere_radius + flow_velocity*C_LIGHT_CGS*influx::lid_time;
   auto & particles = bs.getLocalbodies();
   std::vector<body> new_particles{};
 
@@ -278,6 +281,12 @@ main(int argc, char * argv[]) {
      // grabbing particle coords
      point_t rp = pt.coordinates();
      //step 2: get relevant field info for particle
+     if (with_lid and flecsph::magnitude(rp) > r_L*(1. + 1e-10)) {
+       log_one(error) << "lid: flux particle " << pt.id() << " at r = "
+                      << flecsph::magnitude(rp) << " cm is beyond the end of "
+                      << "the flux r_L = " << r_L << " cm" << std::endl;
+       MPI_Abort(MPI_COMM_WORLD, 1);
+     }
      double vr = density_profiles::Q_ndim_from_data_grid(rp, density_profiles::vr_interp)*C_LIGHT_CGS;
      if (std::abs(vr)<1e-15*C_LIGHT_CGS) continue;
 
@@ -354,7 +363,7 @@ main(int argc, char * argv[]) {
      new_particles.push_back(pt);
   }
 
-  if (strlen(lid_initial_data_prefix) > 0)
+  if (with_lid)
     add_lid_particles(particles, new_particles, set_thermo);
 
   SET_PARAM(nparticles, new_particles.size());
