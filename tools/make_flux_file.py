@@ -64,18 +64,26 @@ radius inside R_b, and the attributes
                      flux, on the clock of the flux file (zero at the start
                      of the evolution); R = sphere_radius
   extraction_radius  R_b [cm]
-The lid parameter file is the one of the interior (lid) relaxation:
+The lid parameter file is the one of the interior (lid) relaxation, which is
+done in a sphere with an outer rim beyond R_b (no wall at R_b; the particles
+beyond R_b are cut in the inversion):
   density_profile     "from_file", required
-  input_density_file  1D table of the interior at t_L, x = r/R_b, with the
-                      radial velocity [c] in column 5 (required)
-  sphere_radius       R_b [cm], required
-  rho_initial         maximal density of the interior [g/cm^3], required
+  input_density_file  1D table of the interior at t_L with the rim, x =
+                      r/sphere_radius, with the radial velocity [c] in column
+                      5 and a node at x = 1 - q (required; made by
+                      add_outer_rim_to_density_profile.py)
+  sphere_radius       outer radius of the rim R_b/(1 - q) [cm], required
+  shell_outer_rim_width
+                      the rim width q in units of sphere_radius, or
+                      shell_rim_width if it is not set; one is required
+  rho_initial         maximal density of the table [g/cm^3], required
   eos_type, poly_gamma, pressure_initial, initial_abar
                       the same polytrope as the flux (same gamma and K)
-The flux must be "from_file" and start at R_b (the hole of the table ends at
-x = R_b/R); if the flux parameter file has spherical reflective walls, they
-must be at R_b and R. The masses of the flux (r >= R_b), of the lid and their
-sum are reported.
+Only the table up to R_b = (1 - q) sphere_radius is written to the group
+"lid". The flux must be "from_file" and start at R_b (the hole of the table
+ends at x = R_b/R, with a node there); if the flux parameter file has
+spherical reflective walls, they must be at R_b and R. The masses of the flux
+(r >= R_b), of the lid, their sum, and the mass of the rim are reported.
 """
 import argparse
 import os
@@ -292,6 +300,19 @@ def shell_mass_tab(r, rho):
                   * np.diff(r))
 
 
+def outer_rim_width(par, fname):
+    """Rim width q = shell_outer_rim_width, or shell_rim_width if it is not
+    set (as in FleCSPH); one of them is required"""
+    for key in ("shell_outer_rim_width", "shell_rim_width"):
+        if key in par and float(par[key]) >= 0:
+            q = float(par[key])
+            if not 0 < q < 1:
+                sys.exit(f"ERROR: {fname}: need 0 < {key} = {q:g} < 1")
+            return q
+    sys.exit(f"ERROR: {fname}: the rim needs shell_outer_rim_width "
+             "(or shell_rim_width)")
+
+
 def read_lid(fname, R, v, gamma, K, par):
     """Interior (lid) profile from the lid parameter file (see above)"""
     lp = read_parameter_file(fname)
@@ -308,10 +329,12 @@ def read_lid(fname, R, v, gamma, K, par):
     def num(key):
         return float(lp.get(key, DEFAULTS.get(key)))
 
-    R_b, rho0 = num("sphere_radius"), num("rho_initial")
+    R_rim, rho0 = num("sphere_radius"), num("rho_initial")
+    q = outer_rim_width(lp, fname)
+    R_b = (1 - q) * R_rim
     if not 0 < R_b < R:
-        sys.exit(f"ERROR: {fname}: need 0 < sphere_radius = R_b < {R:.7e} cm "
-                 "(the outer radius of the flux)")
+        sys.exit(f"ERROR: {fname}: need 0 < R_b = (1 - q) sphere_radius < "
+                 f"{R:.7e} cm (the outer radius of the flux)")
     g_lid, P_lid = num("poly_gamma"), num("pressure_initial")
     K_lid = P_lid / rho0**g_lid
     if abs(g_lid - gamma) > 1e-12 or abs(K_lid / K - 1) > 1e-8:
@@ -332,9 +355,20 @@ def read_lid(fname, R, v, gamma, K, par):
                  "radial velocity [c] in column 5")
     if abs(table.x[0]) > 1e-12 or abs(table.x[-1] - 1) > 1e-12:
         sys.exit(f"ERROR: {lp['input_density_file']}: the lid table must span "
-                 "x = r/R_b = 0..1")
-    return {"R_b": R_b, "r": table.x * R_b,
-            "rho": rho0 * table.rho / table.scale, "vr": table.vr.copy(),
+                 "x = r/sphere_radius = 0..1")
+    # the lid data is the table up to R_b; the rim is for the relaxation only
+    ib = int(np.argmin(np.abs(table.x - (1 - q))))
+    if abs(table.x[ib] - (1 - q)) > 1e-12:
+        sys.exit(f"ERROR: {lp['input_density_file']}: the lid table needs a node "
+                 f"at the edge of the rim x = 1 - q = {1 - q:g} "
+                 "(see add_outer_rim_to_density_profile.py)")
+    keep = slice(0, ib + 1)
+    r = table.x[keep] * R_rim
+    r[-1] = R_b
+    rho = rho0 * table.rho / table.scale     # density scale of the whole table
+    return {"R_b": R_b, "R_rim": R_rim, "q": q, "r": r, "rho": rho[keep],
+            "vr": table.vr[keep].copy(),
+            "M_rim": shell_mass_tab(table.x[ib:] * R_rim, rho[ib:]),
             "abar": num("initial_abar"), "time": (R - R_b) / (v * C_LIGHT)}
 
 
@@ -458,9 +492,12 @@ def main():
         if profile != "from_file":
             sys.exit('ERROR: --lid needs the flux density_profile = "from_file"')
         lid = read_lid(args.lid, R, v, gamma, K, par)
-        if np.any(rho[r < lid["R_b"] * (1 - 1e-9)] > 0):
-            sys.exit("ERROR: the flux table has mass inside R_b = "
-                     f"{lid['R_b']:.7e} cm: with the lid, its hole must end at R_b")
+        jb = int(np.argmin(np.abs(r - lid["R_b"])))
+        if (np.any(rho[r < lid["R_b"] * (1 - 1e-9)] > 0)
+                or abs(r[jb] / lid["R_b"] - 1) > 1e-9):
+            sys.exit("ERROR: the hole of the flux table must end at R_b = "
+                     f"{lid['R_b']:.7e} cm (R_b = (1 - q) sphere_radius of the "
+                     "lid): no mass inside, and a node at R_b")
         lid_fields = thermo(lid["rho"], gamma, K, lid["abar"], lid["vr"])
 
     with h5py.File(output, "w") as f:
@@ -543,6 +580,9 @@ def main():
             print(f"  lid                   : {args.lid}, R_b = {lid['R_b']:.7e} cm, "
                   f"t_L = {lid['time']:.7e} s, {lid['r'].size} nodes, "
                   f"max density {lid['rho'].max():.6g} g/cm^3")
+            print(f"  lid relaxation rim    : q = {lid['q']:g}, R_b .. "
+                  f"{lid['R_rim']:.7e} cm, mass {lid['M_rim'] / M_SUN:.6g} Msun "
+                  "(cut in the inversion)")
             print(f"  mass [Msun]           : flux (r >= R_b) {M_flux / M_SUN:.6g}, "
                   f"lid {M_int / M_SUN:.6g}, total {(M_flux + M_int) / M_SUN:.6g}")
 

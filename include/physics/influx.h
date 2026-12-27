@@ -1056,6 +1056,50 @@ lid_interpolator(const double r, const double theta, const double phi) {
 }
 
 /**
+* @brief   A relaxed lid particle at rp, r = |rp| < R_b, direction n, leaves
+*          the lid through R_b with the constant speed w = v_r of the lid
+*          data at (R_b, n), at the time t_L + (R_b - r)/w. This defines its
+*          INACTIVE worldline in the evolution (kn_ejecta_inversion) and its
+*          place in the unfolded flux, r_rel = R_b + flow_velocity c t_exit,
+*          as a STATIC wall of the flux relaxation (lid_outer_wall_file).
+*          Lid particles at r >= R_b, in the rim of the lid relaxation, are
+*          cut: then it returns false.
+*/
+struct lid_particle_t {
+  point_t n;            // unit radial vector
+  double r, w;          // radius [cm], exit speed w [cm/s]
+  grid_data_point_t gp; // lid data at r n
+  grid_data_point_t gb; // lid data at R_b n
+};
+
+bool
+lid_particle(const point_t & rp, lid_particle_t & lp) {
+  if constexpr (gdimension != 3) {
+    log_one(error) << "lid method: only in 3D" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+    return false;
+  }
+  else {
+  const double R_b = lid_extraction_radius;
+  lp.r = flecsph::magnitude(rp);
+  if (not (lp.r < R_b)) return false;
+  lp.n = (lp.r > 0.) ? point_t(rp/lp.r) : point_t{0., 0., 1.};
+  const double theta = acos(std::max(-1., std::min(1., lp.n[2]))),
+               phi = atan2(lp.n[1], lp.n[0]);
+  lp.gb = lid_interpolator(R_b, theta, phi);
+  lp.w = lp.gb.vr*C_LIGHT_CGS;
+  if (not (lp.w > 0.)) {
+    log_one(error) << "lid: no outflow at R_b (v_r = " << lp.w/C_LIGHT_CGS
+                   << " c) at theta = " << theta << ", phi = " << phi
+                   << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  lp.gp = lid_interpolator(lp.r, theta, phi);
+  return true;
+  }
+}
+
+/**
 * @brief   Initialize the influx namespace
 *
 */

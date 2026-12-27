@@ -42,6 +42,7 @@ using namespace param;
  */
 void
 save_velocityhalf(body & source) {
+  if (source.state() == STATIC) return;
   source.setVelocityhalf(source.getVelocity());
 }
 
@@ -56,6 +57,7 @@ save_velocityhalf(body & source) {
 void
 leapfrog_kick_v(body & source) {
   if (enable_inflow and source.state() == INACTIVE) return;
+  if (source.state() == STATIC) return;
   source.setVelocity(
     source.getVelocity() +
     0.5 * physics::dt * (source.getAcceleration() + source.getGAcceleration()));
@@ -72,6 +74,7 @@ leapfrog_kick_v(body & source) {
 void
 leapfrog_kick_u(body & particle) {
   if (enable_inflow and particle.state() == INACTIVE) return;
+  if (particle.state() == STATIC) return;
   const double du = 0.5 * physics::dt * particle.getDudt();
   const double eint = particle.getInternalenergy();
 
@@ -93,6 +96,7 @@ leapfrog_kick_u(body & particle) {
 void
 leapfrog_kick_e(body & source) {
   if (enable_inflow and source.state() == INACTIVE) return;
+  if (source.state() == STATIC) return;
   source.setTotalenergy(
     source.getTotalenergy() + 0.5 * physics::dt * source.getDedt());
 }
@@ -130,6 +134,12 @@ inactive_velocity(const point_t & pos, const double vr, const double vth,
 bool
 lid_activate(body & source) {
   if (source.state() != INACTIVE) return false;
+  if constexpr (gdimension != 3) {
+    log_one(error) << "lid method: only in 3D" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+    return false;
+  }
+  else {
   const double R_b = influx::extraction_radius;
   const point_t pos = source.coordinates();
   const double r_p = flecsph::magnitude(pos),
@@ -152,6 +162,7 @@ lid_activate(body & source) {
   source.set_radius(cbrt(source.mass()/gp.rho)*sph_eta*kernels::kernel_width);
   source.set_state(NONE);
   return true;
+  }
 }
 
 /**
@@ -162,6 +173,7 @@ lid_activate(body & source) {
  */
 void
 leapfrog_drift(body & source) {
+  if (source.state() == STATIC) return;
   if (enable_inflow and (source.state() == INACTIVE)) {
     point_t pos = source.coordinates();
     point_t vel = source.getVelocity();

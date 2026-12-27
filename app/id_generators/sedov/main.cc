@@ -18,6 +18,7 @@
 #include "eos.h"
 using namespace io;
 #include "bodies_system.h"
+#include "influx.h"
 
 #define SQ(x) ((x) * (x))
 #define CU(x) ((x) * (x) * (x))
@@ -148,6 +149,107 @@ set_derived_params() {
     }
     sprintf(initial_data_file, "%s_%05d.h5part", initial_data_prefix, step);
   }
+}
+
+//
+// lid method (lid_outer_wall_file, see params.h): add the relaxed interior
+// (lid) particles as a STATIC wall beyond the end of the unfolded flux r_L.
+// A lid particle at r < R_b, direction n, leaves R_b at
+// t_exit = t_L + (R_b - r)/w (influx::lid_particle), which is the radius
+// r_w = R_b + v_u t_exit = r_L + v_u (R_b - r)/w of the unfolded flux
+// (v_u = flow_velocity c), with the density rho_w = rho_L (r/r_w)^2 w/v_u
+// (mass conservation; at R_b, this continues the unfolded flux density).
+// Only the particles which reach a flux particle at r_L are kept, i.e.
+// r_w - r_L < (h_L + h_w)/2 (the kernel support), with h_L the smoothing
+// length at the wall density at r_L (lid data at R_b, same direction); those
+// at r >= R_b (the rim of the lid relaxation) are cut.
+//
+void
+add_lid_outer_wall(std::vector<body> & bodies, const double K0) {
+  using namespace param;
+  if constexpr (gdimension != 3) {
+    log_one(error) << "lid_outer_wall_file: only in 3D" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  influx::read_lid(input_flux_files);
+  const double R_b = influx::lid_extraction_radius,
+               v_u = flow_velocity*C_LIGHT_CGS,
+               r_L = R_b + v_u*influx::lid_time;
+  if (std::abs(r_L/sphere_radius - 1.) > 1e-8) {
+    log_one(error) << "lid: the end of the flux r_L = " << r_L
+                   << " cm differs from sphere_radius = " << sphere_radius
+                   << " cm" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+
+  // the last step of the lid file
+  std::string prefix(lid_outer_wall_file);
+  const std::string ext = ".h5part";
+  if (prefix.size() <= ext.size()
+      or prefix.compare(prefix.size() - ext.size(), ext.size(), ext) != 0) {
+    log_one(error) << "lid_outer_wall_file must be a *.h5part file"
+                   << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  hid_t file_id = H5P_openFile(lid_outer_wall_file, H5F_ACC_RDONLY);
+  int64_t last = -1;
+  for (int64_t step = 0; H5P_hasStep(file_id, step); ++step) last = step;
+  int64_t iteration = 0;
+  if (last < 0 or (H5P_setStep(file_id, last),
+      H5P_readAttributeStep(file_id, "iteration", &iteration) != 0)) {
+    log_one(error) << "lid: no steps in " << lid_outer_wall_file << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  H5Fclose(file_id);
+  prefix.resize(prefix.size() - ext.size());
+  body_system<double, gdimension> bs_lid;
+  bs_lid.read_bodies(prefix.c_str(), "", iteration);
+
+  int64_t id_shift = 0;
+  for (const auto & pt : bodies)
+    id_shift = std::max(id_shift, (int64_t)pt.id() + 1);
+  size_t n_wall = 0, n_cut = 0;
+  double r_max = r_L, rho_in = 0., r_in = 2.*r_L;
+  const point_t zero = 0.;
+  for (auto pt : bs_lid.getLocalbodies()) {
+    influx::lid_particle_t lp;
+    if (not influx::lid_particle(pt.coordinates(), lp)) { ++n_cut; continue; }
+    const double r_w = r_L + v_u*(R_b - lp.r)/lp.w,
+               rho_w = lp.gp.rho*SQ(lp.r/r_w)*lp.w/v_u,
+                 h_w = sph_eta*kernels::kernel_width*std::cbrt(pt.mass()/rho_w);
+    const double rho_L = lp.gb.rho*SQ(R_b/r_L)*lp.w/v_u,
+                   h_L = sph_eta*kernels::kernel_width*std::cbrt(pt.mass()/rho_L);
+    if (r_w - r_L >= .5*(h_L + h_w)) continue;
+    pt.set_coordinates(r_w*lp.n);
+    pt.setVelocity(zero);
+    pt.setVelocityhalf(zero);
+    pt.setAcceleration(zero);
+    pt.setDensity(rho_w);
+    pt.set_radius(h_w);
+    pt.set_id(pt.id() + id_shift);
+    pt.set_state(STATIC);
+    pt.setAbar(initial_abar);
+    pt.setElectronfraction(initial_zbar/initial_abar);
+    pt.setTemperature(initial_temp);
+    pt.setEntropy(K0);
+    eos::compute_internal_energy(pt);
+    eos::compute_pressure(pt);
+    pt.setDt(initial_dt);
+    bodies.push_back(pt);
+    ++n_wall;
+    r_max = std::max(r_max, r_w);
+    if (r_w < r_in) { r_in = r_w; rho_in = rho_w; }
+  }
+  SET_PARAM(nparticles, (int64_t)bodies.size());
+  log_one(info) << "lid wall: " << n_wall << " STATIC particles from "
+                << lid_outer_wall_file << " (iteration " << iteration
+                << "), r_L .. " << r_max << " cm, ids from " << id_shift
+                << "; cut " << n_cut << " rim particles r >= R_b" << std::endl;
+  const double rho_flux = rho_initial/density_profiles::spherical_density_scale(0.)
+                        * density_profiles::spherical_density_profile(1.);
+  log_one(info) << "lid wall: innermost density " << rho_in << " g/cm^3 at "
+                << r_in << " cm; flux profile at r_L " << rho_flux << " g/cm^3"
+                << std::endl;
 }
 
 int
@@ -313,6 +415,8 @@ main(int argc, char * argv[]) {
     // set timestep
     particle.setDt(initial_dt);
   }
+
+  if (strlen(lid_outer_wall_file) > 0) add_lid_outer_wall(bodies, K0);
 
   log_one(info) << "Number of particles: " << nparticles << std::endl;
   log_one(info) << "Total number of seeded blast particles: " << particles_blast

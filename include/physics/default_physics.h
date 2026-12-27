@@ -241,6 +241,7 @@ recover_internal_energy(body & particle) {
  */
 void
 recompute_pressure_soundspeed(body& particle) {
+  if (particle.state() == STATIC) return; // frozen
   const double uint = particle.getInternalenergy();
   const double dudt = particle.getDudt();
   if (not(enable_inflow) or (particle.state() != INACTIVE)){
@@ -269,6 +270,7 @@ recompute_pressure_soundspeed(body& particle) {
  */
 void
 recompute_pressure_soundspeed_thermokinetic(body& particle) {
+  if (particle.state() == STATIC) return; // frozen
   const double dedt = particle.getDedt();
   recover_internal_energy(particle);
   const double uint = particle.getInternalenergy();
@@ -558,7 +560,8 @@ void
 compute_density_pressure_soundspeed(body & particle,
   std::vector<body *> & nbs) {
   using namespace kernels;
-  compute_density(particle,nbs);
+  // STATIC particles keep their density; the pressure follows from it
+  if (particle.state() != STATIC) compute_density(particle,nbs);
   if (evolve_internal_energy and thermokinetic_formulation)
     recover_internal_energy(particle);
   if (eos::compute_spct_given_rho_u == nullptr) {
@@ -638,6 +641,10 @@ compute_acceleration(body & particle, std::vector<body *> & nbs) {
   using namespace param;
   using namespace viscosity;
   using namespace kernels;
+  if (particle.state() == STATIC) {
+    particle.setAcceleration(point_t(0.));
+    return;
+  }
 
   // Reset the acceleration
   // \TODO add a function to reset in main_driver
@@ -749,6 +756,7 @@ compute_apm_position_correction(body & particle, std::vector<body *> & nbs) {
   using namespace param;
   using namespace viscosity;
   using namespace kernels;
+  if (particle.state() == STATIC) return;
 
    //Just testing now, will call functions in apm.h
 
@@ -994,7 +1002,7 @@ compute_acceleration_fixedGR(body & particle, std::vector<body *> &nbs) {
 void
 compute_dudt(body & particle, std::vector<body *> & nbs) {
   // Do not change internal energy in relaxation phase
-  if(iteration < relaxation_steps) {
+  if(iteration < relaxation_steps or particle.state() == STATIC) {
     particle.setDudt(0.0);
     return;
   }
@@ -1100,6 +1108,10 @@ void
 compute_dedt(body & particle, std::vector<body *> & nbs) {
   using namespace viscosity;
   using namespace kernels;
+  if (particle.state() == STATIC) {
+    particle.setDedt(0.0);
+    return;
+  }
 
   // this particle (index 'a')
   const double h_a = particle.radius(),
@@ -1230,6 +1242,11 @@ void compute_dt(body& source) {
       ? source.getMinseparation()
       : source.radius()/(sph_eta*kernels::kernel_width);
 
+  if (source.state() == STATIC) { // does not limit the timestep
+    source.setDt(1e24);
+    return;
+  }
+
   if (enable_inflow and (source.state() == INACTIVE)) {
     // for particles in the 'INACTIVE' state, the timestep is determined
     // from the characteristic distance, which is taken to be the maximum
@@ -1337,6 +1354,7 @@ void compute_dt(body& source) {
 void
 add_drag_acceleration(body & particle) {
   using namespace param;
+  if (particle.state() == STATIC) return;
   point_t acc = particle.getAcceleration();
   const point_t vel = particle.getVelocity();
   //printf("acceleration before drag force: a = (%12.5e, %12.5e, %12.5e)\n",acc[0], acc[1], acc[2]);
@@ -1360,6 +1378,7 @@ add_drag_acceleration(body & particle) {
 void
 add_short_range_repulsion(body & particle, std::vector<body *> & nbs) {
   using namespace param;
+  if (particle.state() == STATIC) return;
 
   // this particle (index 'a')
   const double h_a = particle.radius();
@@ -1475,6 +1494,7 @@ void
 compute_smoothinglength(std::vector<body> & bodies) {
   if constexpr (gdimension == 1) {
     for(size_t i = 0; i < bodies.size(); ++i) {
+      if (bodies[i].state() == STATIC) continue; // fixed smoothing length
       double m_b = bodies[i].mass();
       double rho_b = bodies[i].getDensity();
       bodies[i].set_radius(m_b / rho_b * sph_eta * kernels::kernel_width);
@@ -1482,6 +1502,7 @@ compute_smoothinglength(std::vector<body> & bodies) {
   }
   if constexpr (gdimension == 2) {
     for(size_t i = 0; i < bodies.size(); ++i) {
+      if (bodies[i].state() == STATIC) continue; // fixed smoothing length
       double m_b = bodies[i].mass();
       double rho_b = bodies[i].getDensity();
       bodies[i].set_radius(sqrt(m_b / rho_b) * sph_eta * kernels::kernel_width);
@@ -1489,6 +1510,7 @@ compute_smoothinglength(std::vector<body> & bodies) {
   }
   if constexpr (gdimension == 3) {
     for(size_t i = 0; i < bodies.size(); ++i) {
+      if (bodies[i].state() == STATIC) continue; // fixed smoothing length
       double m_b = bodies[i].mass();
       double rho_b = bodies[i].getDensity();
       bodies[i].set_radius(cbrt(m_b / rho_b) * sph_eta * kernels::kernel_width);

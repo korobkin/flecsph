@@ -1116,6 +1116,15 @@ DECLARE_PARAM(int64_t, lid_initial_iteration, 0)
 DECLARE_PARAM(double, lid_method_particle_mass_mismatch, 0.05)
 #endif
 
+//- lid method, sedov generator (flux relaxation): the relaxed interior (lid)
+//  particles (*.h5part, the last step) are added as a STATIC outer wall of
+//  the unfolded flux, beyond the end of the flux r_L = R_b + flow_velocity
+//  t_L; R_b and t_L from the group "lid" of input_flux_files. The inversion
+//  generator drops the STATIC particles. Empty: no wall.
+#ifndef lid_outer_wall_file
+DECLARE_STRING_PARAM(lid_outer_wall_file, "")
+#endif
+
 //- file pattern for input flux files (see influx.h for format)
 #ifndef input_flux_files
 DECLARE_STRING_PARAM(input_flux_files, "")
@@ -2013,6 +2022,9 @@ set_param(const std::string & param_name, const std::string & param_value) {
 #endif
 #ifndef lid_method_particle_mass_mismatch
   READ_NUMERIC_PARAM(lid_method_particle_mass_mismatch)
+#endif
+#ifndef lid_outer_wall_file
+  READ_STRING_PARAM(lid_outer_wall_file)
 #endif
 
 #ifndef input_flux_files

@@ -137,7 +137,7 @@ add_lid_particles(const std::vector<body> & flux_particles,
                   std::vector<body> & new_particles,
                   THERMO set_thermo) {
   using namespace param;
-  const double R_b = sphere_radius, c = C_LIGHT_CGS;
+  const double R_b = sphere_radius;
 
   const double t_L = influx::lid_time;   // read in main()
   if (std::abs(influx::lid_extraction_radius/R_b - 1.) > 1e-8) {
@@ -156,46 +156,32 @@ add_lid_particles(const std::vector<body> & flux_particles,
 
   body_system<double, gdimension> bs_lid;
   bs_lid.read_bodies(lid_initial_data_prefix, "", lid_initial_iteration);
-  double m_lid = 0.0;
-  size_t n_lid = 0;
+  double m_lid = 0.0, m_cut = 0.0;
+  size_t n_lid = 0, n_cut = 0;
   for (auto pt : bs_lid.getLocalbodies()) {
-    const point_t rp = pt.coordinates();
-    const double r_rel = flecsph::magnitude(rp);
-    if (not (r_rel < R_b)) {
-      log_one(error) << "lid: particle " << pt.id() << " at r = " << r_rel
-                     << " cm is outside R_b = " << R_b << " cm" << std::endl;
-      MPI_Abort(MPI_COMM_WORLD, 1);
+    influx::lid_particle_t lp;
+    if (not influx::lid_particle(pt.coordinates(), lp)) { // the rim: cut
+      m_cut += pt.mass();
+      ++n_cut;
+      continue;
     }
-    const point_t n = (r_rel > 0.) ? point_t(rp/r_rel) : point_t{0., 0., 1.};
-    const double theta = acos(std::max(-1., std::min(1., n[2]))),
-                 phi = atan2(n[1], n[0]);
-
-    // drift speed: the flux velocity at R_b at t_L (end of the flux data)
-    const point_t r_end = (R_b + flow_velocity*c*t_L*(1. - 1e-12))*n;
-    const double w =
-      density_profiles::Q_ndim_from_data_grid(r_end, density_profiles::vr_interp)*c;
-    if (not (w > 0.)) {
-      log_one(error) << "lid: no outflow at the end of the flux (v_r = "
-                     << w/c << " c) at theta = " << theta << ", phi = "
-                     << phi << std::endl;
-      MPI_Abort(MPI_COMM_WORLD, 1);
-    }
-    const double r_mir = 2.*R_b - r_rel + w*t_L,   // r~ at t = 0
+    const double r_mir = 2.*R_b - lp.r + lp.w*t_L,   // r~ at t = 0
                  r_inv = R_b*R_b/r_mir;
-    pt.set_coordinates(r_inv*n);
-    pt.setVelocity(point_t{w, 0., 0.});
+    pt.set_coordinates(r_inv*lp.n);
+    pt.setVelocity(point_t{lp.w, 0., 0.});
     pt.set_state(INACTIVE);
     pt.set_id(pt.id() + id_shift);
 
     // inverted density: the shift and reflection r_rel -> r~ keep the
     // radial mass distribution, rho~ = rho_L (r_rel/r~)^2; the inversion
     // multiplies by (R_b/r')^6
-    const auto gp = influx::lid_interpolator(r_rel, theta, phi);
-    set_thermo(pt, gp.rho*SQ(r_rel/r_mir)*std::pow(R_b/r_inv, 6), gp.uint);
+    set_thermo(pt, lp.gp.rho*SQ(lp.r/r_mir)*std::pow(R_b/r_inv, 6), lp.gp.uint);
     m_lid += pt.mass();
     ++n_lid;
     new_particles.push_back(pt);
   }
+  log_one(info) << "lid: cut " << n_cut << " particles of the rim r >= R_b, "
+                << "mass " << m_cut/M_SUN_CGS << " [Msun]" << std::endl;
 
   // mass checks
   const double tol = lid_method_particle_mass_mismatch,
@@ -277,15 +263,21 @@ main(int argc, char * argv[]) {
 
   //printf("initial iteration passed to id generator is: %5d\n",initial_iteration);
   // go through the particles and set interpolated quantities
+  size_t n_static = 0, n_beyond = 0;
+  double m_beyond = 0.0, r_beyond = 0.0;
   for(auto & pt : particles) {
+     // the static wall of the flux relaxation (lid_outer_wall_file): drop
+     if (pt.state() == STATIC) { ++n_static; continue; }
      // grabbing particle coords
      point_t rp = pt.coordinates();
      //step 2: get relevant field info for particle
-     if (with_lid and flecsph::magnitude(rp) > r_L*(1. + 1e-10)) {
-       log_one(error) << "lid: flux particle " << pt.id() << " at r = "
-                      << flecsph::magnitude(rp) << " cm is beyond the end of "
-                      << "the flux r_L = " << r_L << " cm" << std::endl;
-       MPI_Abort(MPI_COMM_WORLD, 1);
+     // with the lid, the flux data ends at r_L: drop the flux particles
+     // which the (soft) STATIC wall let slightly beyond it
+     if (with_lid and flecsph::magnitude(rp) > r_L) {
+       ++n_beyond;
+       m_beyond += pt.mass();
+       r_beyond = std::max(r_beyond, flecsph::magnitude(rp));
+       continue;
      }
      double vr = density_profiles::Q_ndim_from_data_grid(rp, density_profiles::vr_interp)*C_LIGHT_CGS;
      if (std::abs(vr)<1e-15*C_LIGHT_CGS) continue;
@@ -362,6 +354,14 @@ main(int argc, char * argv[]) {
        density_profiles::Q_ndim_from_data_grid(rp, density_profiles::eps_interp));
      new_particles.push_back(pt);
   }
+  if (n_static > 0)
+    log_one(info) << "dropped " << n_static << " STATIC (wall) particles"
+                  << std::endl;
+  if (n_beyond > 0)
+    log_one(info) << "lid: dropped " << n_beyond << " flux particles beyond "
+                  << "the end of the flux r_L = " << r_L << " cm (up to "
+                  << r_beyond << " cm), mass " << m_beyond/M_SUN_CGS
+                  << " [Msun]" << std::endl;
 
   if (with_lid)
     add_lid_particles(particles, new_particles, set_thermo);

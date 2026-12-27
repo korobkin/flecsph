@@ -45,9 +45,14 @@ enum state_t : int {
                    //<  only participates in gravitational interactions
                    //   (prehaps should be renamed to 'POINTMASS')
 
-    INACTIVE = 4   //<- in the particle injection algorithm, particles
-                   //   are 'INACTIVE' while moving in the injection 
+    INACTIVE = 4,  //<- in the particle injection algorithm, particles
+                   //   are 'INACTIVE' while moving in the injection
                    //   volume, before crossing the inflow boundary
+
+    STATIC = 6     //<- static wall particle: fixed position, velocity
+                   //   (zero), density and smoothing length; it enters the
+                   //   SPH sums of its neighbors (density and pressure
+                   //   forces), with its pressure from the frozen density
 };
 
 template<class KEY>
