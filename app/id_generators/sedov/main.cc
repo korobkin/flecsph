@@ -159,10 +159,12 @@ set_derived_params() {
 // r_w = R_b + v_u t_exit = r_L + v_u (R_b - r)/w of the unfolded flux
 // (v_u = flow_velocity c), with the density rho_w = rho_L (r/r_w)^2 w/v_u
 // (mass conservation; at R_b, this continues the unfolded flux density).
-// Only the particles which reach a flux particle at r_L are kept, i.e.
-// r_w - r_L < (h_L + h_w)/2 (the kernel support), with h_L the smoothing
-// length at the wall density at r_L (lid data at R_b, same direction); those
-// at r >= R_b (the rim of the lid relaxation) are cut.
+// Only a layer of one smoothing length h_L (at the wall density at r_L: lid
+// data at R_b, same direction) is kept, r_w - r_L < h_L: it covers the kernel
+// of a flux particle at r_L. The deeper particles, from near the center of
+// the lid, have a very low density and huge smoothing lengths: they would
+// reach across the whole flux, with a net push from their few, uneven
+// positions. Those at r >= R_b (the rim of the lid relaxation) are cut.
 //
 void
 add_lid_outer_wall(std::vector<body> & bodies, const double K0) {
@@ -219,7 +221,7 @@ add_lid_outer_wall(std::vector<body> & bodies, const double K0) {
                  h_w = sph_eta*kernels::kernel_width*std::cbrt(pt.mass()/rho_w);
     const double rho_L = lp.gb.rho*SQ(R_b/r_L)*lp.w/v_u,
                    h_L = sph_eta*kernels::kernel_width*std::cbrt(pt.mass()/rho_L);
-    if (r_w - r_L >= .5*(h_L + h_w)) continue;
+    if (r_w - r_L >= h_L) continue;
     pt.set_coordinates(r_w*lp.n);
     pt.setVelocity(zero);
     pt.setVelocityhalf(zero);
