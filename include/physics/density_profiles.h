@@ -1164,10 +1164,15 @@ read_input_density_h5file(const char * ifname) {
        int km = std::max(kth - 1, 0);
        double dtheta = theta_grid[kp] - theta_grid[km];
        for (int jph = 0; jph < dims[1]; jph++) {
-           int jp = jph + 1;
-           int jm = jph ? (jph - 1) : (dims[1] - 2);
+           const int nphi = dims[1] - 1; // excluding periodic ghost
+
+           int jp = (jph == nphi) ? 1 : jph + 1;
+           int jm = (jph == 0) ? nphi - 1 : jph - 1;
+
            double dphi = phi_grid[jp] - phi_grid[jm];
-           if (jph == 0) dphi = phi_grid[dims[1]-1] - phi_grid[dims[1]-2];
+
+           if (jph == 0 || jph == nphi)
+               dphi += 2*M_PI;
            for (int ir = 0; ir < dims[2]; ir++) {
                int ijk = ir + dims[2]*(jph + dims[1]*kth);
                int ip  = std::min(ir + 1, (int)(dims[2]-1));
